@@ -10,7 +10,7 @@ HTTP, JSON/script, Nacos, CAT, and Prometheus modules are consumed from the pinn
 historical application import revision.
 
 The current reusable Fiber dependency is pinned at
-`913c898beac1db28464d8fcb992b349c3cc08374` (upstream `master`, fetched 2026-11-30). The pinned
+`f7f04ea121d0aebe5a17c0e566646a6c8dd15627` (upstream `master`, fetched 2026-11-30). The pinned
 revision carries one repository-owned compatibility patch — the glibc 2.17 regex-cache
 `thread_local` destructor removal (`native/patches/0001`, see `native/patches/README.md`); the
 historical TLS dynamic-credential lifetime defect
@@ -19,6 +19,28 @@ briefly patched against `f832d5458d3bfca1cefa45a4c7a6cb1cd0662f23`, is fixed ups
 The repository-owned regression
 `ProxyExecutorTest.StreamsChunkedUpstreamWhoseFramingArrivesSeparatelyFromPayload` still guards
 the HTTP/1 chunked split-framing fix from the application side.
+The reviewed update range from the previous pin is
+`913c898beac1db28464d8fcb992b349c3cc08374..f7f04ea121d0aebe5a17c0e566646a6c8dd15627` (three
+non-merge commits, fast-forward). It lands two HTTP shutdown/timeout fixes and unified header size
+limits across all three HTTP versions: `9f3a3d9c` (upstream issue #54) adds
+`Http3ServerOptions::header_timeout` (default `10s`, covering frame headers, skipped unknown
+frames, and HEADERS decoding so half-open HTTP/3 streams cannot stall idle reclamation or graceful
+shutdown) and removes the unused `Http3ServerOptions::body_timeout` in favor of caller-supplied
+`HttpExchange::read_body()` timeouts; `7c5859cf` (upstream issue #52) fixes an HTTP/2
+`State::Closing` deadlock when the connection send window is exhausted on EOF or connection-error
+GOAWAY by withdrawing queued unencoded sends and rejecting new stream sends after outbound close;
+and `f7f04ea1` unifies default header limits across HTTP/1, HTTP/2, and HTTP/3 to 32 KiB per
+header field/line and 136 KiB per header list/section (`include/fiber/http/HttpHeaderLimits.h`),
+renaming the HTTP/2 and HTTP/3 limit knobs to `max_header_field_size` and `max_header_list_size`,
+switching `Http1HeaderParseBuffer` growth to fixed `large_size` chunks (8 KiB init + 4 × 32 KiB)
+with `MessageTooLarge` mapping on `HeaderTooLarge`, advertising `SETTINGS_MAX_HEADER_LIST_SIZE` /
+`SETTINGS_MAX_FIELD_SECTION_SIZE`, and enforcing RFC 9113 layered HPACK discard +
+`RST_STREAM`/`GOAWAY(ENHANCE_YOUR_CALM)` on HTTP/2 and `H3_EXCESSIVE_LOAD` on HTTP/3.
+`AccessServer` stages its HTTP/1, HTTP/2, and HTTP/3 endpoints with default header limits and
+timeouts without referencing the removed/renamed fields, so online listeners inherit the 10s
+HTTP/3 header timeout and unified 32 KiB / 136 KiB header caps automatically; no access-server
+source adaptation was needed, and `native/patches/0001` still applies unchanged and stays bound to
+the new pin.
 The reviewed update range from the previous pin is
 `aae472c775ba801c8e0f5ae1b36b3e2697ae9dd6..913c898beac1db28464d8fcb992b349c3cc08374` (fifteen
 non-merge commits, fast-forward). Its behavioral core is three library improvements: script GC and
