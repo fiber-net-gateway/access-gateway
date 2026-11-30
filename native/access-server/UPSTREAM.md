@@ -10,7 +10,7 @@ HTTP, JSON/script, Nacos, CAT, and Prometheus modules are consumed from the pinn
 historical application import revision.
 
 The current reusable Fiber dependency is pinned at
-`aae472c775ba801c8e0f5ae1b36b3e2697ae9dd6` (upstream `master`, fetched 2026-11-26). The pinned
+`913c898beac1db28464d8fcb992b349c3cc08374` (upstream `master`, fetched 2026-11-30). The pinned
 revision carries one repository-owned compatibility patch — the glibc 2.17 regex-cache
 `thread_local` destructor removal (`native/patches/0001`, see `native/patches/README.md`); the
 historical TLS dynamic-credential lifetime defect
@@ -19,6 +19,29 @@ briefly patched against `f832d5458d3bfca1cefa45a4c7a6cb1cd0662f23`, is fixed ups
 The repository-owned regression
 `ProxyExecutorTest.StreamsChunkedUpstreamWhoseFramingArrivesSeparatelyFromPayload` still guards
 the HTTP/1 chunked split-framing fix from the application side.
+The reviewed update range from the previous pin is
+`aae472c775ba801c8e0f5ae1b36b3e2697ae9dd6..913c898beac1db28464d8fcb992b349c3cc08374` (fifteen
+non-merge commits, fast-forward). Its behavioral core is three library improvements: script GC and
+text conversion become `noexcept` and zero-copy (`0ecb59f1`: `Allocator`, `JsValue`, `GcHeap`, and
+GC APIs are marked `noexcept`, throwing `gc_string_to_utf8(..., std::string &)` overloads are
+removed in favor of `noexcept` `gc_string_utf8_view`, and `node_as_text`/`node_json_to_string` in
+`fiber/script/std/NodeText.h` return a borrowed `std::string_view` backed by `NodeTextScratch`);
+CAT collector transport fixes queue desync on batched partial writes when priority frames arrive
+and changes `CatClientOptions::collector_write_timeout` from `1000ms` to `0` by default — waiting
+for socket writability under backpressure without disconnecting, matching the official CAT Java/C
+clients, while positive timeouts remain accepted (`7475ed3d`); and `http_script`'s
+`HttpClientFuncs` replaces `std::string` staging with `IoBuf`/`IoBufChain` plus additive
+`form_encoded_size`/`form_encode_into` helpers in `fiber/common/util/UrlForm.h` (`5af9c8f8`). The
+remaining commits add upstream CI/Docker/README assets, pass `-fexperimental-library` for libc++
+`jthread`/`stop_token` in `cmake/SelectToolchain.cmake` (`643c2829`), guard `__has_feature` for
+GCC in `tests/support/AllocFailure.h` (`442d5616`), sequence compression test calls (`855b4bb6`),
+and ignore `.openidea` (`913c898b`). Access-server adapted its three `node_as_text` sites:
+`EdgeFunctionLibrary` (`set_header_fn`, `add_header_fn`, `add_cookie_fn` use `NodeTextScratch`
+with no `std::string` staging, and `send_two_fn` mirrors upstream `ResponseFuncs`),
+`AccessScriptRuntime::evaluate_template` appends the returned view into `output`, and
+`EdgeFunctionLibraryTest` drops the removed fallback; `AccessServerConfig` does not override
+`collector_write_timeout`, so online CAT senders inherit the `0` default automatically, and
+`native/patches/0001` still applies unchanged and stays bound to the new pin.
 The reviewed update range from the previous pin is
 `47d847858fcdc26054bf12f55c65d44807781d0d..aae472c775ba801c8e0f5ae1b36b3e2697ae9dd6` (ten
 non-merge commits, fast-forward). Its behavioral core is QUIC version 2 (RFC 9369) and QUIC

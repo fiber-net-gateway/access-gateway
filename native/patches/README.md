@@ -1,7 +1,7 @@
 # Native compatibility patches
 
 Temporary, narrowly scoped patches applied on top of the pinned
-`third_party/fiber-gateway-cpp` submodule revision (`aae472c775ba801c8e0f5ae1b36b3e2697ae9dd6`,
+`third_party/fiber-gateway-cpp` submodule revision (`913c898beac1db28464d8fcb992b349c3cc08374`,
 see `native/access-server/UPSTREAM.md`). Each patch exists because the pinned
 revision contains a defect that blocks this product, the fix belongs upstream,
 and waiting for a pin update is not acceptable.

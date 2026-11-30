@@ -113,9 +113,7 @@ protected:
         outcome.is_undefined = kind == fiber::script::JsNodeType::Undefined;
         if (kind == fiber::script::JsNodeType::String) {
             std::string_view sv;
-            if (!fiber::script::std_lib::string_utf8_view(value, sv)) {
-                fiber::script::std_lib::node_as_text(value, outcome.text);
-            } else {
+            if (fiber::script::std_lib::string_utf8_view(value, sv)) {
                 outcome.text.assign(sv);
             }
         }

@@ -60,7 +60,8 @@ Result<void> AccessScriptRuntime::evaluate_template(void *, http_script::ScriptE
     }
     const script::JsNodeType type = script::js_value_type(result.value());
     if (type != script::JsNodeType::Null && type != script::JsNodeType::Undefined) {
-        script::std_lib::node_as_text(result.value(), output);
+        script::std_lib::NodeTextScratch scratch;
+        output.append(script::std_lib::node_as_text(result.value(), scratch));
     }
     return {};
 }
