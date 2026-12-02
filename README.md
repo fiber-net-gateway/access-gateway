@@ -341,8 +341,9 @@ Routes, Project lists, gray rules, TLS certificates, and edge functions all upda
 ### Observability & Upgrades
 
 - **Prometheus & Grafana:** fixed-schema bounded metrics with LRU eviction for dynamic families
-  ([bounded metrics](native/access-server/docs/bounded-metrics.md)) plus two ready-to-use dashboards
-  in [`deploy/grafana/`](deploy/grafana/) (Request Handling and Runtime Health).
+  ([bounded metrics](native/access-server/docs/bounded-metrics.md)) plus three ready-to-use dashboards
+  in [`deploy/grafana/`](deploy/grafana/) (Request Handling, Runtime Health, and Edge Functions / WAF
+  for security operations).
 - **Tracing & Logging:** CAT request trees, `HI-TRACE-ID`, W3C `traceparent`/`tracestate`,
   asynchronous rotating access logs (100 MB, drop-on-full without backpressure), and structured edge
   function event logs.

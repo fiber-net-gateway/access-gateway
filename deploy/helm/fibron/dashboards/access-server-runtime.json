@@ -30,6 +30,18 @@
       "tooltip": "access-server 请求处理 (流量 / 延迟 / 代理 / WebSocket)",
       "type": "dashboard",
       "url": "/d/access-server-requests"
+    },
+    {
+      "asDropdown": false,
+      "icon": "external link",
+      "includeVars": true,
+      "keepTime": true,
+      "tags": [],
+      "targetBlank": false,
+      "title": "Edge functions / WAF view →",
+      "tooltip": "边缘函数与 WAF 命中 (rule hits / 执行健康 / 配置装配)",
+      "type": "dashboard",
+      "url": "/d/access-server-waf"
     }
   ],
   "panels": [
