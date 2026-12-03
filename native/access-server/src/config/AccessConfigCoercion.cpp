@@ -92,128 +92,160 @@ std::string_view trim_java(std::string_view value) noexcept {
     return value;
 }
 
-DecodeResult<std::string> java_string(const AccessJsonValue &value, std::string_view field) {
-    if (value.is_text()) {
-        return std::string(value.as_text());
+bool decode_java_string(JsonDecodeContext &ctx, std::string &out) {
+    if (ctx.is_text()) {
+        out.assign(ctx.current_token()->view);
+        return true;
     }
-    if (value.is_integer()) {
+    if (ctx.is_integer()) {
         std::array<char, 32> buffer{};
-        const auto conversion = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value.as_integer());
-        return std::string(buffer.data(), conversion.ptr);
+        const auto conversion = std::to_chars(buffer.data(), buffer.data() + buffer.size(), ctx.current_token()->inum);
+        out.assign(buffer.data(), conversion.ptr);
+        return true;
     }
-    if (value.is_bool()) {
-        return std::string(value.as_bool() ? "true" : "false");
+    if (ctx.is_bool()) {
+        out.assign(ctx.current_token()->bval ? "true" : "false");
+        return true;
     }
-    if (value.is_double()) {
+    if (ctx.is_double() || ctx.is_big_number()) {
         // Jackson returns the original numeric token when coercing a floating
-        // point value to String, including exponent spelling and trailing .0.
-        return std::string(value.number_text());
+        // point or big-number value to String, including exponent spelling and
+        // trailing .0.
+        std::string_view raw;
+        if (!ctx.current_number_text(raw)) {
+            return false;
+        }
+        out.assign(raw);
+        return true;
     }
-    if (value.is_big_number()) {
-        return std::string(value.number_text());
-    }
-    return invalid_field(field, "expected a scalar string value or null");
+    return ctx.invalid_field("expected a scalar string value or null");
 }
 
-DecodeResult<std::optional<std::string>> nullable_java_string(const AccessJsonValue &value, std::string_view field) {
-    if (value.is_null()) {
-        return std::optional<std::string>{};
+bool decode_nullable_java_string(JsonDecodeContext &ctx, std::optional<std::string> &out) {
+    if (ctx.is_null()) {
+        out.reset();
+        return true;
     }
-    auto decoded = java_string(value, field);
-    if (!decoded) {
-        return std::unexpected(std::move(decoded.error()));
+    std::string decoded;
+    if (!decode_java_string(ctx, decoded)) {
+        return false;
     }
-    return std::optional<std::string>(std::move(*decoded));
+    out = std::move(decoded);
+    return true;
 }
 
-DecodeResult<std::int32_t> java_int32(const AccessJsonValue &value, std::string_view field) {
-    if (value.is_null()) {
-        return 0;
+bool decode_java_int32(JsonDecodeContext &ctx, std::int32_t &out) {
+    if (ctx.is_null()) {
+        out = 0;
+        return true;
     }
-    if (value.is_integer()) {
-        const std::int64_t integer = value.as_integer();
+    if (ctx.is_integer()) {
+        const std::int64_t integer = ctx.current_token()->inum;
         if (integer < std::numeric_limits<std::int32_t>::min() || integer > std::numeric_limits<std::int32_t>::max()) {
-            return out_of_range(field, "integer exceeds Java int range");
+            return ctx.out_of_range("integer exceeds Java int range");
         }
-        return static_cast<std::int32_t>(integer);
+        out = static_cast<std::int32_t>(integer);
+        return true;
     }
-    if (value.is_text()) {
+    if (ctx.is_text()) {
         std::int32_t integer = 0;
-        if (!parse_signed_decimal(trim_java(value.as_text()), integer)) {
-            return invalid_field(field, "expected Java int");
+        if (!parse_signed_decimal(trim_java(ctx.current_token()->view), integer)) {
+            return ctx.invalid_field("expected Java int");
         }
-        return integer;
+        out = integer;
+        return true;
     }
-    if (value.is_double()) {
-        const double number = value.as_double();
+    if (ctx.is_double()) {
+        const double number = ctx.current_token()->fnum;
         if (number < static_cast<double>(std::numeric_limits<std::int32_t>::min()) ||
             number > static_cast<double>(std::numeric_limits<std::int32_t>::max())) {
-            return out_of_range(field, "number exceeds Java int range");
+            return ctx.out_of_range("number exceeds Java int range");
         }
-        return static_cast<std::int32_t>(number);
+        out = static_cast<std::int32_t>(number);
+        return true;
     }
-    return invalid_field(field, "expected Java int");
+    return ctx.invalid_field("expected Java int");
 }
 
-DecodeResult<std::optional<bool>> nullable_java_bool(const AccessJsonValue &value, std::string_view field) {
-    if (value.is_null()) {
-        return std::optional<bool>{};
+bool decode_nullable_java_bool(JsonDecodeContext &ctx, std::optional<bool> &out) {
+    if (ctx.is_null()) {
+        out.reset();
+        return true;
     }
-    if (value.is_bool()) {
-        return std::optional<bool>(value.as_bool());
+    if (ctx.is_bool()) {
+        out = ctx.current_token()->bval;
+        return true;
     }
-    if (value.is_integer()) {
-        return std::optional<bool>(value.as_integer() != 0);
+    if (ctx.is_integer()) {
+        out = (ctx.current_token()->inum != 0);
+        return true;
     }
-    if (value.is_text()) {
-        const std::string_view text = trim_java(value.as_text());
+    if (ctx.is_text()) {
+        const std::string_view text = trim_java(ctx.current_token()->view);
         if (text.empty()) {
-            return std::optional<bool>{};
+            out.reset();
+            return true;
         }
         if (equals_ascii_case(text, "true")) {
-            return std::optional<bool>(true);
+            out = true;
+            return true;
         }
         if (equals_ascii_case(text, "false")) {
-            return std::optional<bool>(false);
+            out = false;
+            return true;
         }
     }
-    return invalid_field(field, "expected Java Boolean");
+    return ctx.invalid_field("expected Java Boolean");
 }
 
-DecodeResult<ResponseGzipConfig> response_gzip(const AccessJsonValue &value, std::string_view field) {
-    if (value.is_bool()) {
-        return ResponseGzipConfig{
-                .enabled = value.as_bool(),
+bool decode_response_gzip(JsonDecodeContext &ctx, ResponseGzipConfig &out) {
+    if (ctx.is_bool()) {
+        out = ResponseGzipConfig{
+                .enabled = ctx.current_token()->bval,
                 .level = kDefaultGzipLevel,
         };
+        return true;
     }
-    if (value.is_integer()) {
-        const std::int64_t level = value.as_integer();
+    if (ctx.is_integer()) {
+        const std::int64_t level = ctx.current_token()->inum;
         if (level < 1 || level > 9) {
-            return out_of_range(field, "gzip level must be between 1 and 9");
+            return ctx.out_of_range("gzip level must be between 1 and 9");
         }
-        return ResponseGzipConfig{
+        out = ResponseGzipConfig{
                 .enabled = true,
                 .level = static_cast<std::uint8_t>(level),
         };
+        return true;
     }
-    return invalid_field(field, "gzip must be a boolean or an integer level between 1 and 9");
+    return ctx.invalid_field("gzip must be a boolean or an integer level between 1 and 9");
 }
 
-DecodeResult<std::optional<std::int64_t>> duration_millis(const AccessJsonValue &value, std::string_view field) {
-    if (value.is_null()) {
-        return std::optional<std::int64_t>{};
+bool decode_optional_response_gzip(JsonDecodeContext &ctx, std::optional<ResponseGzipConfig> &out) {
+    ResponseGzipConfig decoded;
+    if (!decode_response_gzip(ctx, decoded)) {
+        return false;
     }
-    if (value.is_integer()) {
-        return std::optional<std::int64_t>(value.as_integer());
+    out = decoded;
+    return true;
+}
+
+bool decode_duration_millis(JsonDecodeContext &ctx, std::optional<std::int64_t> &out) {
+    if (ctx.is_null()) {
+        out.reset();
+        return true;
     }
-    if (!value.is_text()) {
-        return invalid_field(field, "unsupported duration token");
+    if (ctx.is_integer()) {
+        out = ctx.current_token()->inum;
+        return true;
+    }
+    if (!ctx.is_text()) {
+        return ctx.invalid_field("unsupported duration token");
     }
 
-    const std::string_view text = trim_java(value.as_text());
+    const std::string_view text = trim_java(ctx.current_token()->view);
     if (text.empty()) {
-        return std::optional<std::int64_t>{};
+        out.reset();
+        return true;
     }
 
     std::size_t digit_end = 0;
@@ -221,18 +253,18 @@ DecodeResult<std::optional<std::int64_t>> duration_millis(const AccessJsonValue 
         ++digit_end;
     }
     if (digit_end == 0) {
-        return invalid_field(field, "unsupported duration");
+        return ctx.invalid_field("unsupported duration");
     }
 
     const std::string_view suffix = text.substr(digit_end);
     if (!suffix.empty() && !equals_ascii_case(suffix, "ms") && !equals_ascii_case(suffix, "s")) {
-        return invalid_field(field, "unsupported duration");
+        return ctx.invalid_field("unsupported duration");
     }
 
     std::uint32_t raw = 0;
     if (!parse_unsigned_decimal(text.substr(0, digit_end), raw) ||
         raw > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
-        return out_of_range(field, "duration number exceeds Java int range");
+        return ctx.out_of_range("duration number exceeds Java int range");
     }
 
     std::uint32_t millis_bits = raw;
@@ -242,27 +274,30 @@ DecodeResult<std::optional<std::int64_t>> duration_millis(const AccessJsonValue 
         millis_bits *= 1000U;
     }
     const auto millis = std::bit_cast<std::int32_t>(millis_bits);
-    return std::optional<std::int64_t>(millis);
+    out = millis;
+    return true;
 }
 
-DecodeResult<std::optional<std::int64_t>> data_size(const AccessJsonValue &value, std::string_view field) {
-    if (value.is_null()) {
-        return std::optional<std::int64_t>{};
+bool decode_data_size(JsonDecodeContext &ctx, std::optional<std::int64_t> &out) {
+    if (ctx.is_null()) {
+        out.reset();
+        return true;
     }
-    if (value.is_integer()) {
-        return std::optional<std::int64_t>(value.as_integer());
+    if (ctx.is_integer()) {
+        out = ctx.current_token()->inum;
+        return true;
     }
-    if (!value.is_text()) {
-        return invalid_field(field, "unsupported data size token");
+    if (!ctx.is_text()) {
+        return ctx.invalid_field("unsupported data size token");
     }
 
-    const std::string_view text = trim_java(value.as_text());
+    const std::string_view text = trim_java(ctx.current_token()->view);
     std::size_t digit_end = 0;
     while (digit_end < text.size() && text[digit_end] >= '0' && text[digit_end] <= '9') {
         ++digit_end;
     }
     if (digit_end == 0 || text.size() - digit_end > 1) {
-        return invalid_field(field, "unsupported data size");
+        return ctx.invalid_field("unsupported data size");
     }
 
     unsigned int shift = 0;
@@ -281,72 +316,73 @@ DecodeResult<std::optional<std::int64_t>> data_size(const AccessJsonValue &value
                 shift = 30;
                 break;
             default:
-                return invalid_field(field, "unsupported data size");
+                return ctx.invalid_field("unsupported data size");
         }
     }
 
     std::uint64_t raw = 0;
     if (!parse_unsigned_decimal(text.substr(0, digit_end), raw) ||
         raw > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-        return out_of_range(field, "data size number exceeds Java long range");
+        return ctx.out_of_range("data size number exceeds Java long range");
     }
     const std::uint64_t shifted = raw << shift;
     const std::int64_t result = std::bit_cast<std::int64_t>(shifted);
     if (result <= 0) {
-        return invalid_field(field, "data size string must produce a positive value");
+        return ctx.invalid_field("data size string must produce a positive value");
     }
-    return std::optional<std::int64_t>(result);
+    out = result;
+    return true;
 }
 
-DecodeResult<StringConfigMap> string_map(const AccessJsonValue &value, std::string_view field,
-                                         const ProjectRouteLimits &limits) {
-    if (value.is_null()) {
-        return StringConfigMap{};
+bool decode_string_map(JsonDecodeContext &ctx, StringConfigMap &out, const ProjectRouteLimits &limits) {
+    if (ctx.is_null()) {
+        out.clear();
+        return true;
     }
-    if (!value.is_object()) {
-        return invalid_field(field, "expected object or null");
-    }
-    if (value.as_object().size() > limits.max_header_entries) {
-        return limit_exceeded(field, "entry count exceeds the configured limit");
-    }
-
     StringConfigMap result;
-    for (const auto &entry: value.as_object()) {
-        const std::string path = child_path(field, entry.key);
-        auto decoded = nullable_java_string(entry.value, path);
-        if (!decoded) {
-            return std::unexpected(std::move(decoded.error()));
+    std::size_t entry_count = 0;
+    const bool ok = decode_object_entries(ctx, "expected object or null", [&](std::string_view key) -> bool {
+        if (entry_count >= limits.max_header_entries) {
+            return ctx.limit_exceeded("entry count exceeds the configured limit");
         }
-        set_string_entry(result, std::string(entry.key), std::move(*decoded));
+        ++entry_count;
+        JsonDecodeContext::FieldScope scope(ctx, key);
+        std::optional<std::string> decoded;
+        if (!decode_nullable_java_string(ctx, decoded)) {
+            return false;
+        }
+        set_string_entry(result, std::string(key), std::move(decoded));
+        return true;
+    });
+    if (!ok) {
+        return false;
     }
-    return result;
+    out = std::move(result);
+    return true;
 }
 
-DecodeResult<NullableStringSet> string_set(const AccessJsonValue &value, std::string_view field,
-                                           std::size_t max_items) {
-    if (value.is_null()) {
-        return NullableStringSet{};
+bool decode_string_set(JsonDecodeContext &ctx, NullableStringSet &out, std::size_t max_items) {
+    if (ctx.is_null()) {
+        out.clear();
+        return true;
     }
-    if (!value.is_array()) {
-        return invalid_field(field, "expected array or null");
-    }
-
     NullableStringSet result;
-    const json::JsonArray<AccessJsonValue> &array = value.as_array();
-    if (array.size() > max_items) {
-        return limit_exceeded(field, "entry count exceeds the configured limit");
+    const bool ok = decode_array_elements(ctx, max_items, "expected array or null",
+                                          "entry count exceeds the configured limit", [&](std::size_t) -> bool {
+                                              std::optional<std::string> decoded;
+                                              if (!decode_nullable_java_string(ctx, decoded)) {
+                                                  return false;
+                                              }
+                                              if (std::find(result.begin(), result.end(), decoded) == result.end()) {
+                                                  result.push_back(std::move(decoded));
+                                              }
+                                              return true;
+                                          });
+    if (!ok) {
+        return false;
     }
-    result.reserve(array.size());
-    for (std::size_t i = 0; i < array.size(); ++i) {
-        auto decoded = nullable_java_string(array[i], index_path(field, i));
-        if (!decoded) {
-            return std::unexpected(std::move(decoded.error()));
-        }
-        if (std::find(result.begin(), result.end(), *decoded) == result.end()) {
-            result.push_back(std::move(*decoded));
-        }
-    }
-    return result;
+    out = std::move(result);
+    return true;
 }
 
 } // namespace fiber::access_server::config_detail

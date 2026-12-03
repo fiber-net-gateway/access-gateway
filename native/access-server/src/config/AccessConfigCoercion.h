@@ -2,7 +2,6 @@
 #define FIBER_ACCESS_SERVER_ACCESS_CONFIG_COERCION_H
 
 #include "AccessConfig.h"
-#include "AccessConfigErrorBuilder.h"
 #include "AccessConfigJson.h"
 #include "AccessConfigLimits.h"
 
@@ -18,51 +17,52 @@ namespace fiber::access_server::config_detail {
 
 [[nodiscard]] std::string_view trim_java(std::string_view value) noexcept;
 
-[[nodiscard]] DecodeResult<std::string> java_string(const AccessJsonValue &value, std::string_view field);
-[[nodiscard]] DecodeResult<std::optional<std::string>> nullable_java_string(const AccessJsonValue &value,
-                                                                            std::string_view field);
-[[nodiscard]] DecodeResult<std::int32_t> java_int32(const AccessJsonValue &value, std::string_view field);
-[[nodiscard]] DecodeResult<std::optional<bool>> nullable_java_bool(const AccessJsonValue &value,
-                                                                   std::string_view field);
-[[nodiscard]] DecodeResult<ResponseGzipConfig> response_gzip(const AccessJsonValue &value, std::string_view field);
+[[nodiscard]] bool decode_java_string(JsonDecodeContext &ctx, std::string &out);
+[[nodiscard]] bool decode_nullable_java_string(JsonDecodeContext &ctx, std::optional<std::string> &out);
+[[nodiscard]] bool decode_java_int32(JsonDecodeContext &ctx, std::int32_t &out);
+[[nodiscard]] bool decode_nullable_java_bool(JsonDecodeContext &ctx, std::optional<bool> &out);
+[[nodiscard]] bool decode_response_gzip(JsonDecodeContext &ctx, ResponseGzipConfig &out);
+[[nodiscard]] bool decode_optional_response_gzip(JsonDecodeContext &ctx, std::optional<ResponseGzipConfig> &out);
 
 template<typename Enum>
 using EnumLookup = std::initializer_list<std::pair<std::string_view, Enum>>;
 
 template<typename Enum>
-[[nodiscard]] DecodeResult<std::optional<Enum>> java_enum(const AccessJsonValue &value, std::string_view field,
-                                                          EnumLookup<Enum> values) {
-    if (value.is_null()) {
-        return std::optional<Enum>{};
+[[nodiscard]] bool decode_java_enum(JsonDecodeContext &ctx, std::optional<Enum> &out, EnumLookup<Enum> values) {
+    if (ctx.is_null()) {
+        out.reset();
+        return true;
     }
-    if (value.is_text()) {
+    if (ctx.is_text()) {
+        const std::string_view text = ctx.current_token()->view;
         for (const auto &[name, candidate]: values) {
-            if (value.as_text() == name) {
-                return std::optional<Enum>(candidate);
+            if (text == name) {
+                out = candidate;
+                return true;
             }
         }
         // READ_UNKNOWN_ENUM_VALUES_AS_NULL is enabled in the Java mapper.
-        return std::optional<Enum>{};
+        out.reset();
+        return true;
     }
-    if (value.is_integer()) {
-        const std::int64_t ordinal = value.as_integer();
+    if (ctx.is_integer()) {
+        const std::int64_t ordinal = ctx.current_token()->inum;
         if (ordinal < 0 || ordinal >= static_cast<std::int64_t>(values.size())) {
-            return std::optional<Enum>{};
+            out.reset();
+            return true;
         }
         auto iterator = values.begin();
         std::advance(iterator, ordinal);
-        return std::optional<Enum>(iterator->second);
+        out = iterator->second;
+        return true;
     }
-    return invalid_field(field, "expected enum name, ordinal, or null");
+    return ctx.invalid_field("expected enum name, ordinal, or null");
 }
 
-[[nodiscard]] DecodeResult<std::optional<std::int64_t>> duration_millis(const AccessJsonValue &value,
-                                                                        std::string_view field);
-[[nodiscard]] DecodeResult<std::optional<std::int64_t>> data_size(const AccessJsonValue &value, std::string_view field);
-[[nodiscard]] DecodeResult<StringConfigMap> string_map(const AccessJsonValue &value, std::string_view field,
-                                                       const ProjectRouteLimits &limits);
-[[nodiscard]] DecodeResult<NullableStringSet> string_set(const AccessJsonValue &value, std::string_view field,
-                                                         std::size_t max_items);
+[[nodiscard]] bool decode_duration_millis(JsonDecodeContext &ctx, std::optional<std::int64_t> &out);
+[[nodiscard]] bool decode_data_size(JsonDecodeContext &ctx, std::optional<std::int64_t> &out);
+[[nodiscard]] bool decode_string_map(JsonDecodeContext &ctx, StringConfigMap &out, const ProjectRouteLimits &limits);
+[[nodiscard]] bool decode_string_set(JsonDecodeContext &ctx, NullableStringSet &out, std::size_t max_items);
 
 } // namespace fiber::access_server::config_detail
 

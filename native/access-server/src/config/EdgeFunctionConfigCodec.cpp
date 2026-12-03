@@ -5,27 +5,30 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-#include <fiber/common/json/JsonParser.h>
-#include <fiber/common/mem/BufPool.h>
-
 namespace fiber::access_server {
 namespace {
 
-using config_detail::AccessJsonValue;
+using config_detail::decode_array_elements;
+using config_detail::decode_struct;
 using config_detail::DecodeFailure;
 using config_detail::DecodeResult;
+using config_detail::DuplicateFieldMode;
 using config_detail::index_path;
 using config_detail::invalid_field;
-using config_detail::limit_exceeded;
+using config_detail::JsonDecodeContext;
 using config_detail::make_error;
-using config_detail::out_of_range;
-using config_detail::parse_access_json;
+using config_detail::optional_field;
+using config_detail::parse_json_object_or_null;
+using config_detail::required_field;
+using config_detail::StructDecodePolicy;
+using config_detail::UnknownFieldMode;
 
 constexpr std::int32_t kMaxPriority = 1'000'000;
 
@@ -39,8 +42,6 @@ std::string child(std::string_view parent, std::string_view key) {
 DecodeFailure config_error(AccessConfigErrorCode code, std::string field, std::string message) {
     return std::unexpected(make_error(code, std::move(field), std::move(message)));
 }
-
-DecodeFailure unknown_key(const std::string &field) { return invalid_field(field, "unknown field"); }
 
 bool is_lower_alnum(char value) noexcept { return (value >= 'a' && value <= 'z') || (value >= '0' && value <= '9'); }
 
@@ -86,155 +87,213 @@ bool valid_glob(std::string_view glob) noexcept {
     return true;
 }
 
-DecodeResult<std::int32_t> strict_int32(const AccessJsonValue &value, const std::string &field) {
-    if (!value.is_integer()) {
-        return std::unexpected(invalid_field(field, "expected an integer"));
+bool decode_strict_int32(JsonDecodeContext &ctx, std::int32_t &out) {
+    if (!ctx.is_integer()) {
+        return ctx.invalid_field("expected an integer");
     }
-    const std::int64_t parsed = value.as_integer();
-    if (parsed < INT32_MIN || parsed > INT32_MAX) {
-        return std::unexpected(out_of_range(field, "integer out of range"));
+    const std::int64_t parsed = ctx.current_token()->inum;
+    if (parsed < std::numeric_limits<std::int32_t>::min() || parsed > std::numeric_limits<std::int32_t>::max()) {
+        return ctx.out_of_range("integer out of range");
     }
-    return static_cast<std::int32_t>(parsed);
+    out = static_cast<std::int32_t>(parsed);
+    return true;
 }
 
-DecodeResult<std::vector<std::string>> glob_list(const AccessJsonValue &value, const std::string &field,
-                                                 const EdgeFunctionLimits &limits) {
-    if (!value.is_array()) {
-        return std::unexpected(invalid_field(field, "expected an array of project name globs"));
-    }
-    const auto &array = value.as_array();
-    if (array.size() > limits.max_globs_per_selector) {
-        return std::unexpected(limit_exceeded(field, "glob count exceeds the configured limit"));
-    }
+bool decode_glob_list(JsonDecodeContext &ctx, std::vector<std::string> &out, const EdgeFunctionLimits &limits) {
     std::vector<std::string> result;
-    result.reserve(array.size());
-    for (std::size_t index = 0; index < array.size(); ++index) {
-        const std::string path = index_path(field, index);
-        const AccessJsonValue &item = array[index];
-        if (!item.is_text()) {
-            return std::unexpected(invalid_field(path, "expected a project name glob string"));
-        }
-        const std::string_view glob = item.as_text();
-        if (!valid_glob(glob)) {
-            return std::unexpected(invalid_field(path, "glob must be non-empty printable text without ';'"));
-        }
-        if (glob.size() > limits.max_glob_bytes) {
-            return std::unexpected(limit_exceeded(path, "glob bytes exceed the configured limit"));
-        }
-        result.emplace_back(glob);
+    const bool ok =
+            decode_array_elements(ctx, limits.max_globs_per_selector, "expected an array of project name globs",
+                                  "glob count exceeds the configured limit", [&](std::size_t) -> bool {
+                                      if (!ctx.is_text()) {
+                                          return ctx.invalid_field("expected a project name glob string");
+                                      }
+                                      const std::string_view glob = ctx.current_token()->view;
+                                      if (!valid_glob(glob)) {
+                                          return ctx.invalid_field("glob must be non-empty printable text without ';'");
+                                      }
+                                      if (glob.size() > limits.max_glob_bytes) {
+                                          return ctx.limit_exceeded("glob bytes exceed the configured limit");
+                                      }
+                                      result.emplace_back(glob);
+                                      return true;
+                                  });
+    if (!ok) {
+        return false;
     }
-    return result;
+    out = std::move(result);
+    return true;
 }
 
-DecodeResult<EdgeFunctionProjectsSelector> projects_selector(const AccessJsonValue &value, const std::string &field,
-                                                             const EdgeFunctionLimits &limits) {
-    if (!value.is_object()) {
-        return std::unexpected(invalid_field(field, "expected a projects selector"));
-    }
+bool decode_projects_selector(JsonDecodeContext &ctx, EdgeFunctionProjectsSelector &out,
+                              const EdgeFunctionLimits &limits) {
+    static constexpr StructDecodePolicy kPolicy{
+            .unknown = UnknownFieldMode::Reject,
+            .duplicate = DuplicateFieldMode::Reject,
+            .expected_object_message = "expected a projects selector",
+            .unknown_field_message = "unknown field",
+            .duplicate_field_message = "duplicate field",
+    };
+    const auto globs = [&limits](JsonDecodeContext &c, std::vector<std::string> &v) {
+        return decode_glob_list(c, v, limits);
+    };
+
     EdgeFunctionProjectsSelector projects;
-    for (const auto &selector: value.as_object()) {
-        const std::string selector_path = child(field, selector.key);
-        if (selector.key == "include") {
-            auto decoded = glob_list(selector.value, selector_path, limits);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            projects.include = std::move(*decoded);
-        } else if (selector.key == "exclude") {
-            auto decoded = glob_list(selector.value, selector_path, limits);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            projects.exclude = std::move(*decoded);
-        } else {
-            return unknown_key(selector_path);
-        }
+    if (!decode_struct(ctx, projects, kPolicy, optional_field<&EdgeFunctionProjectsSelector::include, "include">(globs),
+                       optional_field<&EdgeFunctionProjectsSelector::exclude, "exclude">(globs))) {
+        return false;
     }
     if (projects.include.empty()) {
-        return std::unexpected(invalid_field(field, "selector must declare at least one include glob"));
+        return ctx.invalid_field("selector must declare at least one include glob");
     }
-    return projects;
+    out = std::move(projects);
+    return true;
 }
 
-DecodeResult<EdgeFunctionIndexEntry> index_entry(const AccessJsonValue &value, const std::string &field,
-                                                 const EdgeFunctionLimits &limits) {
-    if (!value.is_object()) {
-        return std::unexpected(invalid_field(field, "expected a function object"));
+bool decode_sha256(JsonDecodeContext &ctx, std::string &out) {
+    if (!ctx.is_text() || !valid_sha256_hex(ctx.current_token()->view)) {
+        return ctx.invalid_field("expected 64 lowercase hex sha256 characters");
     }
-    EdgeFunctionIndexEntry entry;
-    bool have_projects = false;
-    for (const auto &property: value.as_object()) {
-        const std::string path = child(field, property.key);
-        if (property.key == "name") {
-            if (!property.value.is_text() || !valid_function_name(property.value.as_text())) {
-                return std::unexpected(
-                        invalid_field(path, "function name must be 1-64 bytes of [a-z0-9-] with alphanumeric edges"));
-            }
-            if (property.value.as_text().size() > limits.max_function_name_bytes) {
-                return std::unexpected(limit_exceeded(path, "function name bytes exceed the configured limit"));
-            }
-            entry.name.assign(property.value.as_text());
-        } else if (property.key == "sha256") {
-            if (!property.value.is_text() || !valid_sha256_hex(property.value.as_text())) {
-                return std::unexpected(invalid_field(path, "expected 64 lowercase hex sha256 characters"));
-            }
-            entry.sha256_hex.assign(property.value.as_text());
-        } else if (property.key == "phase") {
-            if (!property.value.is_text()) {
-                return std::unexpected(invalid_field(path, "expected a phase string"));
-            }
-            const std::string_view phase = property.value.as_text();
-            if (phase == "request_head") {
-                entry.phase = EdgeFunctionPhase::RequestHead;
-            } else if (phase == "request_body") {
-                entry.phase = EdgeFunctionPhase::RequestBody;
-            } else {
-                return std::unexpected(invalid_field(path, "phase must be request_head or request_body"));
-            }
-        } else if (property.key == "projects") {
-            have_projects = true;
-            auto decoded = projects_selector(property.value, path, limits);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            entry.projects = std::move(*decoded);
-        } else if (property.key == "priority") {
-            auto decoded = strict_int32(property.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            if (*decoded < 0 || *decoded > kMaxPriority) {
-                return std::unexpected(out_of_range(path, "priority must be within [0, 1000000]"));
-            }
-            entry.priority = *decoded;
-        } else if (property.key == "ratio") {
-            auto decoded = strict_int32(property.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            if (*decoded < 0 || *decoded > kEdgeFunctionFullRatio) {
-                return std::unexpected(out_of_range(path, "ratio must be within [0, 10000]"));
-            }
-            entry.ratio = *decoded;
-        } else if (property.key == "replaces") {
-            if (!property.value.is_text() || !valid_function_name(property.value.as_text())) {
-                return std::unexpected(invalid_field(path, "replaces must name a function slug"));
-            }
-            entry.replaces.assign(property.value.as_text());
-        } else {
-            return unknown_key(path);
+    out.assign(ctx.current_token()->view);
+    return true;
+}
+
+bool decode_phase(JsonDecodeContext &ctx, EdgeFunctionPhase &out) {
+    if (!ctx.is_text()) {
+        return ctx.invalid_field("expected a phase string");
+    }
+    const std::string_view phase = ctx.current_token()->view;
+    if (phase == "request_head") {
+        out = EdgeFunctionPhase::RequestHead;
+        return true;
+    }
+    if (phase == "request_body") {
+        out = EdgeFunctionPhase::RequestBody;
+        return true;
+    }
+    return ctx.invalid_field("phase must be request_head or request_body");
+}
+
+bool decode_priority(JsonDecodeContext &ctx, std::int32_t &out) {
+    std::int32_t parsed = 0;
+    if (!decode_strict_int32(ctx, parsed)) {
+        return false;
+    }
+    if (parsed < 0 || parsed > kMaxPriority) {
+        return ctx.out_of_range("priority must be within [0, 1000000]");
+    }
+    out = parsed;
+    return true;
+}
+
+bool decode_ratio(JsonDecodeContext &ctx, std::int32_t &out) {
+    std::int32_t parsed = 0;
+    if (!decode_strict_int32(ctx, parsed)) {
+        return false;
+    }
+    if (parsed < 0 || parsed > kEdgeFunctionFullRatio) {
+        return ctx.out_of_range("ratio must be within [0, 10000]");
+    }
+    out = parsed;
+    return true;
+}
+
+bool decode_replaces(JsonDecodeContext &ctx, std::string &out) {
+    if (!ctx.is_text() || !valid_function_name(ctx.current_token()->view)) {
+        return ctx.invalid_field("replaces must name a function slug");
+    }
+    out.assign(ctx.current_token()->view);
+    return true;
+}
+
+bool decode_index_entry(JsonDecodeContext &ctx, EdgeFunctionIndexEntry &out, const EdgeFunctionLimits &limits) {
+    static constexpr StructDecodePolicy kPolicy{
+            .unknown = UnknownFieldMode::Reject,
+            .duplicate = DuplicateFieldMode::Reject,
+            .expected_object_message = "expected a function object",
+            .unknown_field_message = "unknown field",
+            .duplicate_field_message = "duplicate field",
+    };
+    const auto name = [&limits](JsonDecodeContext &c, std::string &v) -> bool {
+        if (!c.is_text() || !valid_function_name(c.current_token()->view)) {
+            return c.invalid_field("function name must be 1-64 bytes of [a-z0-9-] with alphanumeric edges");
         }
+        if (c.current_token()->view.size() > limits.max_function_name_bytes) {
+            return c.limit_exceeded("function name bytes exceed the configured limit");
+        }
+        v.assign(c.current_token()->view);
+        return true;
+    };
+    const auto projects = [&limits](JsonDecodeContext &c, EdgeFunctionProjectsSelector &v) {
+        return decode_projects_selector(c, v, limits);
+    };
+
+    return decode_struct(
+            ctx, out, kPolicy,
+            required_field<&EdgeFunctionIndexEntry::name, "name">(name, "function is missing the name field"),
+            required_field<&EdgeFunctionIndexEntry::sha256_hex, "sha256">(decode_sha256,
+                                                                          "function is missing the sha256 field"),
+            optional_field<&EdgeFunctionIndexEntry::phase, "phase">(decode_phase),
+            required_field<&EdgeFunctionIndexEntry::projects, "projects">(projects,
+                                                                          "function is missing the projects selector"),
+            optional_field<&EdgeFunctionIndexEntry::priority, "priority">(decode_priority),
+            optional_field<&EdgeFunctionIndexEntry::ratio, "ratio">(decode_ratio),
+            optional_field<&EdgeFunctionIndexEntry::replaces, "replaces">(decode_replaces));
+}
+
+bool decode_version(JsonDecodeContext &ctx, std::int32_t &out) {
+    std::int32_t parsed = 0;
+    if (!decode_strict_int32(ctx, parsed)) {
+        return false;
     }
-    if (entry.name.empty()) {
-        return std::unexpected(invalid_field(child(field, "name"), "function is missing the name field"));
+    if (parsed < 0) {
+        return ctx.out_of_range("version must be non-negative");
     }
-    if (entry.sha256_hex.empty()) {
-        return std::unexpected(invalid_field(child(field, "sha256"), "function is missing the sha256 field"));
+    out = parsed;
+    return true;
+}
+
+bool decode_functions_list(JsonDecodeContext &ctx, std::vector<EdgeFunctionIndexEntry> &out,
+                           const EdgeFunctionLimits &limits) {
+    std::vector<EdgeFunctionIndexEntry> functions;
+    const bool ok = decode_array_elements(ctx, limits.max_functions, "expected an array of functions",
+                                          "function count exceeds the configured limit", [&](std::size_t) -> bool {
+                                              EdgeFunctionIndexEntry decoded;
+                                              if (!decode_index_entry(ctx, decoded, limits)) {
+                                                  return false;
+                                              }
+                                              for (const EdgeFunctionIndexEntry &existing: functions) {
+                                                  if (existing.name == decoded.name) {
+                                                      return ctx.fail(AccessConfigErrorCode::Conflict,
+                                                                      "duplicate function name: " + decoded.name);
+                                                  }
+                                              }
+                                              functions.push_back(std::move(decoded));
+                                              return true;
+                                          });
+    if (!ok) {
+        return false;
     }
-    if (!have_projects) {
-        return std::unexpected(invalid_field(child(field, "projects"), "function is missing the projects selector"));
-    }
-    return entry;
+    out = std::move(functions);
+    return true;
+}
+
+bool decode_index_config(JsonDecodeContext &ctx, EdgeFunctionIndexConfig &out, const EdgeFunctionLimits &limits) {
+    static constexpr StructDecodePolicy kPolicy{
+            .unknown = UnknownFieldMode::Reject,
+            .duplicate = DuplicateFieldMode::Reject,
+            .expected_object_message = "edge-function index must be an object or null",
+            .unknown_field_message = "unknown field",
+            .duplicate_field_message = "duplicate field",
+            .unknown_field_root_prefix = "index",
+    };
+    const auto functions = [&limits](JsonDecodeContext &c, std::vector<EdgeFunctionIndexEntry> &v) {
+        return decode_functions_list(c, v, limits);
+    };
+
+    return decode_struct(ctx, out, kPolicy,
+                         required_field<&EdgeFunctionIndexConfig::version, "version">(
+                                 decode_version, "index is missing the version field"),
+                         optional_field<&EdgeFunctionIndexConfig::functions, "functions">(functions));
 }
 
 // `replaces` relationships need the whole index, so they run after every entry
@@ -284,60 +343,15 @@ EdgeFunctionIndexResult parse_edge_function_index_config(std::string_view conten
                             "edge-function index payload exceeds the configured byte limit");
     }
 
-    mem::BufPool pool;
-    json::JsonParser parser;
-    auto root = parse_access_json(content, pool, parser);
-    if (!root) {
-        return std::unexpected(std::move(root.error()));
-    }
-    if (root->is_null()) {
-        return std::optional<EdgeFunctionIndexConfig>(EdgeFunctionIndexConfig{});
-    }
-    if (!root->is_object()) {
-        return config_error(AccessConfigErrorCode::InvalidRoot, {}, "edge-function index must be an object or null");
-    }
-
     EdgeFunctionIndexConfig config;
-    bool have_version = false;
-    for (const auto &property: root->as_object()) {
-        if (property.key == "version") {
-            have_version = true;
-            auto decoded = strict_int32(property.value, "version");
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            if (*decoded < 0) {
-                return std::unexpected(out_of_range("version", "version must be non-negative"));
-            }
-            config.version = *decoded;
-        } else if (property.key == "functions") {
-            if (!property.value.is_array()) {
-                return std::unexpected(invalid_field("functions", "expected an array of functions"));
-            }
-            if (property.value.as_array().size() > edge_limits.max_functions) {
-                return std::unexpected(limit_exceeded("functions", "function count exceeds the configured limit"));
-            }
-            const auto &array = property.value.as_array();
-            config.functions.reserve(array.size());
-            for (std::size_t index = 0; index < array.size(); ++index) {
-                auto decoded = index_entry(array[index], index_path("functions", index), edge_limits);
-                if (!decoded) {
-                    return std::unexpected(std::move(decoded.error()));
-                }
-                for (const EdgeFunctionIndexEntry &existing: config.functions) {
-                    if (existing.name == decoded->name) {
-                        return config_error(AccessConfigErrorCode::Conflict, index_path("functions", index),
-                                            "duplicate function name: " + decoded->name);
-                    }
-                }
-                config.functions.push_back(std::move(*decoded));
-            }
-        } else {
-            return unknown_key(child("index", property.key));
-        }
+    auto parsed = parse_json_object_or_null(
+            content, "edge-function index must be an object or null",
+            [&](JsonDecodeContext &ctx) { return decode_index_config(ctx, config, edge_limits); });
+    if (!parsed) {
+        return std::unexpected(std::move(parsed.error()));
     }
-    if (!have_version) {
-        return std::unexpected(invalid_field("version", "index is missing the version field"));
+    if (!*parsed) {
+        return std::optional<EdgeFunctionIndexConfig>(EdgeFunctionIndexConfig{});
     }
     if (auto within_limits = validate_edge_function_index_limits(config, limits); !within_limits) {
         return std::unexpected(std::move(within_limits.error()));
