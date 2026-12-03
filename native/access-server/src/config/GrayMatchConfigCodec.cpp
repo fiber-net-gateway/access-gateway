@@ -10,62 +10,62 @@
 #include <string_view>
 #include <utility>
 
-#include <fiber/common/json/JsonParser.h>
-#include <fiber/common/mem/BufPool.h>
-
 namespace fiber::access_server {
 namespace {
 
-using config_detail::AccessJsonValue;
-using config_detail::child_path;
-using config_detail::DecodeResult;
-using config_detail::invalid_field;
-using config_detail::java_int32;
-using config_detail::limit_exceeded;
-using config_detail::string_set;
+using config_detail::decode_java_int32;
+using config_detail::decode_object_entries;
+using config_detail::decode_string_set;
+using config_detail::decode_struct;
+using config_detail::DuplicateFieldMode;
+using config_detail::JsonDecodeContext;
+using config_detail::optional_field;
+using config_detail::parse_json_object_or_null;
+using config_detail::StructDecodePolicy;
+using config_detail::UnknownFieldMode;
 
-DecodeResult<GrayMatchConfig> gray_match_config(const json::JsonObject<AccessJsonValue> &object,
-                                                const GrayRuleLimits &limits) {
-    GrayMatchConfig result;
-    if (object.size() > limits.max_rules) {
-        return limit_exceeded("rules", "gray rule count exceeds the configured limit");
-    }
-    for (const auto &entry: object) {
-        const std::string entry_path(entry.key);
-        if (entry.value.is_null() || !entry.value.is_object()) {
-            return invalid_field(entry_path, "expected gray-match object");
-        }
+bool decode_gray_match_entry(JsonDecodeContext &ctx, GrayMatchConfigEntry &out, const GrayRuleLimits &limits) {
+    static constexpr StructDecodePolicy kPolicy{
+            .unknown = UnknownFieldMode::Ignore,
+            .duplicate = DuplicateFieldMode::LastWins,
+            .expected_object_message = "expected gray-match object",
+    };
+    const auto cidrs = [&limits](JsonDecodeContext &c, NullableStringSet &v) {
+        return decode_string_set(c, v, limits.max_cidrs_per_rule);
+    };
 
-        GrayMatchConfigEntry decoded_entry{
-                .entry = std::string(entry.key),
-        };
-        for (const auto &property: entry.value.as_object()) {
-            const std::string path = child_path(entry_path, property.key);
-            if (property.key == "ratio") {
-                auto decoded = java_int32(property.value, path);
-                if (!decoded) {
-                    return std::unexpected(std::move(decoded.error()));
+    return decode_struct(ctx, out, kPolicy, optional_field<&GrayMatchConfigEntry::ratio, "ratio">(decode_java_int32),
+                         optional_field<&GrayMatchConfigEntry::cidrs, "cidrs">(cidrs));
+}
+
+bool decode_gray_match_config(JsonDecodeContext &ctx, GrayMatchConfig &out, const GrayRuleLimits &limits) {
+    std::size_t entry_count = 0;
+    return decode_object_entries(
+            ctx, "gray-match configuration must be an object or null", [&](std::string_view key) -> bool {
+                if (entry_count >= limits.max_rules) {
+                    return ctx.fail_at(AccessConfigErrorCode::LimitExceeded, "rules",
+                                       "gray rule count exceeds the configured limit");
                 }
-                decoded_entry.ratio = *decoded;
-            } else if (property.key == "cidrs") {
-                auto decoded = string_set(property.value, path, limits.max_cidrs_per_rule);
-                if (!decoded) {
-                    return std::unexpected(std::move(decoded.error()));
-                }
-                decoded_entry.cidrs = std::move(*decoded);
-            }
-        }
+                ++entry_count;
 
-        const auto existing = std::find_if(result.begin(), result.end(), [&](const GrayMatchConfigEntry &current) {
-            return current.entry == decoded_entry.entry;
-        });
-        if (existing == result.end()) {
-            result.push_back(std::move(decoded_entry));
-        } else {
-            *existing = std::move(decoded_entry);
-        }
-    }
-    return result;
+                JsonDecodeContext::FieldScope scope(ctx, key);
+                GrayMatchConfigEntry decoded_entry{
+                        .entry = std::string(key),
+                };
+                if (!decode_gray_match_entry(ctx, decoded_entry, limits)) {
+                    return false;
+                }
+
+                const auto existing = std::find_if(out.begin(), out.end(), [&](const GrayMatchConfigEntry &current) {
+                    return current.entry == decoded_entry.entry;
+                });
+                if (existing == out.end()) {
+                    out.push_back(std::move(decoded_entry));
+                } else {
+                    *existing = std::move(decoded_entry);
+                }
+                return true;
+            });
 }
 
 } // namespace
@@ -79,28 +79,20 @@ GrayMatchConfigResult parse_gray_match_config(std::string_view content, const Ac
                                                          "gray rules payload exceeds the configured byte limit"));
     }
 
-    mem::BufPool pool;
-    json::JsonParser parser;
-    auto root = config_detail::parse_access_json(content, pool, parser);
-    if (!root) {
-        return std::unexpected(std::move(root.error()));
+    GrayMatchConfig config;
+    auto parsed = parse_json_object_or_null(
+            content, "gray-match configuration must be an object or null",
+            [&](JsonDecodeContext &ctx) { return decode_gray_match_config(ctx, config, limits.gray_rules); });
+    if (!parsed) {
+        return std::unexpected(std::move(parsed.error()));
     }
-    if (root->is_null()) {
+    if (!*parsed) {
         return std::optional<GrayMatchConfig>(GrayMatchConfig{});
     }
-    if (!root->is_object()) {
-        return std::unexpected(config_detail::make_error(AccessConfigErrorCode::InvalidRoot, {},
-                                                         "gray-match configuration must be an object or null"));
-    }
-    auto decoded = gray_match_config(root->as_object(), limits.gray_rules);
-    if (!decoded) {
-        return std::unexpected(std::move(decoded.error()));
-    }
-    auto within_limits = validate_gray_match_config_limits(*decoded, limits);
-    if (!within_limits) {
+    if (auto within_limits = validate_gray_match_config_limits(config, limits); !within_limits) {
         return std::unexpected(std::move(within_limits.error()));
     }
-    return std::optional<GrayMatchConfig>(std::move(*decoded));
+    return std::optional<GrayMatchConfig>(std::move(config));
 }
 
 } // namespace fiber::access_server

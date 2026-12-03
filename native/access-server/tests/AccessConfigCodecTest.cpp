@@ -383,6 +383,40 @@ TEST(AccessConfigCodecTest, ProcessesDuplicateKnownFieldsInInputOrder) {
     auto invalid = parse_project_config(R"({"version":"not-an-int","version":2})");
     ASSERT_FALSE(invalid);
     EXPECT_EQ(invalid.error().field, "version");
+
+    auto container_overwrite = parse_project_config(
+            R"({"routes":[{"proxy_headers":{"A":"1"},"proxy_headers":{"B":"2"},"addresses":["10.0.0.1:80"],"addresses":["10.0.0.2:80"],"body":{"type":"TEXT","content":"old"},"body":{"type":"BASE64"}}]})");
+    ASSERT_TRUE(container_overwrite) << container_overwrite.error().message;
+    ASSERT_TRUE(*container_overwrite);
+    const RouteConfig &route = require_route(**container_overwrite, 0);
+    ASSERT_EQ(route.proxy_headers.size(), 1U);
+    EXPECT_EQ(route.proxy_headers[0].name, "B");
+    ASSERT_TRUE(route.proxy_headers[0].value);
+    EXPECT_EQ(*route.proxy_headers[0].value, "2");
+    ASSERT_EQ(route.addresses.size(), 1U);
+    ASSERT_TRUE(route.addresses[0]);
+    EXPECT_EQ(*route.addresses[0], "10.0.0.2:80");
+    ASSERT_TRUE(route.body);
+    ASSERT_TRUE(route.body->type);
+    EXPECT_EQ(*route.body->type, BodyType::Base64);
+    EXPECT_FALSE(route.body->content);
+}
+
+TEST(AccessConfigCodecTest, SkipsNestedUnknownFieldsHandlesBigNumbersAndLongKeys) {
+    auto skipped = parse_project_config(
+            R"({"unknown_nested":{"a":[1,{"b":[true,null,"text"]}]},"version":5,"routes":[{"unknown_arr":[[1,2],{"k":"v"}],"path":99999999999999999999999999999}]})");
+    ASSERT_TRUE(skipped) << skipped.error().message;
+    ASSERT_TRUE(*skipped);
+    EXPECT_EQ((**skipped).version, 5);
+    ASSERT_TRUE(require_route(**skipped, 0).path);
+    EXPECT_EQ(*require_route(**skipped, 0).path, "99999999999999999999999999999");
+
+    const std::string long_header(160, 'x');
+    const std::string invalid_long_key = R"({"routes":[{"proxy_headers":{")" + long_header + R"(":[1]}}]})";
+    auto long_key_error = parse_project_config(invalid_long_key);
+    ASSERT_FALSE(long_key_error);
+    EXPECT_EQ(long_key_error.error().code, AccessConfigErrorCode::InvalidField);
+    EXPECT_EQ(long_key_error.error().field, "routes[0].proxy_headers." + long_header);
 }
 
 TEST(AccessConfigCodecTest, PreservesJacksonScalarCoercionSpelling) {
@@ -422,6 +456,14 @@ TEST(AccessConfigCodecTest, DistinguishesEmptyContentNullAndInvalidRoot) {
     auto array = parse_project_config("[]");
     EXPECT_FALSE(array);
     EXPECT_EQ(array.error().code, AccessConfigErrorCode::InvalidRoot);
+
+    auto trailing_after_null = parse_project_config("null 1");
+    ASSERT_FALSE(trailing_after_null);
+    EXPECT_EQ(trailing_after_null.error().code, AccessConfigErrorCode::InvalidJson);
+
+    auto trailing_after_object = parse_project_config("{} []");
+    ASSERT_FALSE(trailing_after_object);
+    EXPECT_EQ(trailing_after_object.error().code, AccessConfigErrorCode::InvalidJson);
 }
 
 TEST(AccessConfigCodecTest, PreservesMalformedJsonOffsetAndNestedFieldPath) {

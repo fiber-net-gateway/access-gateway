@@ -4,7 +4,6 @@
 #include "AccessConfigErrorBuilder.h"
 #include "AccessConfigJson.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -12,333 +11,224 @@
 #include <utility>
 #include <vector>
 
-#include <fiber/common/json/JsonParser.h>
-#include <fiber/common/mem/BufPool.h>
-
 namespace fiber::access_server {
 namespace {
 
-using config_detail::AccessJsonValue;
-using config_detail::child_path;
-using config_detail::data_size;
-using config_detail::DecodeResult;
-using config_detail::duration_millis;
-using config_detail::index_path;
-using config_detail::invalid_field;
-using config_detail::java_enum;
-using config_detail::java_int32;
-using config_detail::java_string;
-using config_detail::limit_exceeded;
-using config_detail::nullable_java_bool;
-using config_detail::nullable_java_string;
-using config_detail::response_gzip;
-using config_detail::string_map;
-using config_detail::string_set;
+using config_detail::decode_array_elements;
+using config_detail::decode_data_size;
+using config_detail::decode_duration_millis;
+using config_detail::decode_java_enum;
+using config_detail::decode_java_int32;
+using config_detail::decode_java_string;
+using config_detail::decode_nullable_java_bool;
+using config_detail::decode_nullable_java_string;
+using config_detail::decode_object_entries;
+using config_detail::decode_optional_response_gzip;
+using config_detail::decode_string_map;
+using config_detail::decode_string_set;
+using config_detail::decode_struct;
+using config_detail::DuplicateFieldMode;
+using config_detail::JsonDecodeContext;
+using config_detail::optional_field;
+using config_detail::parse_json_object_or_null;
+using config_detail::required_field;
+using config_detail::StructDecodePolicy;
+using config_detail::UnknownFieldMode;
 
-DecodeResult<std::optional<RouteBodyConfig>> route_body(const AccessJsonValue &value, std::string_view field) {
-    if (value.is_null()) {
-        return std::optional<RouteBodyConfig>{};
-    }
-    if (!value.is_object()) {
-        return invalid_field(field, "expected body object or null");
-    }
-
-    RouteBodyConfig result;
-    for (const auto &entry: value.as_object()) {
-        const std::string path = child_path(field, entry.key);
-        if (entry.key == "type") {
-            auto decoded = java_enum<BodyType>(
-                    entry.value, path,
-                    {{"TEXT", BodyType::Text}, {"BASE64", BodyType::Base64}, {"TEMPLATE", BodyType::Template}});
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.type = *decoded;
-        } else if (entry.key == "content") {
-            auto decoded = nullable_java_string(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.content = std::move(*decoded);
-        }
-    }
-    return std::optional<RouteBodyConfig>(std::move(result));
+bool decode_body_type(JsonDecodeContext &ctx, std::optional<BodyType> &out) {
+    return decode_java_enum<BodyType>(
+            ctx, out, {{"TEXT", BodyType::Text}, {"BASE64", BodyType::Base64}, {"TEMPLATE", BodyType::Template}});
 }
 
-DecodeResult<std::optional<RouteUpstreamTlsConfig>> route_upstream_tls(const AccessJsonValue &value,
-                                                                       std::string_view field) {
-    if (value.is_null()) {
-        return std::optional<RouteUpstreamTlsConfig>{};
-    }
-    if (!value.is_object()) {
-        return invalid_field(field, "expected upstream_tls object or null");
+bool decode_optional_route_body(JsonDecodeContext &ctx, std::optional<RouteBodyConfig> &out) {
+    if (ctx.is_null()) {
+        out.reset();
+        return true;
     }
 
-    RouteUpstreamTlsConfig result;
-    bool generation_seen = false;
-    bool verification_seen = false;
-    bool ca_pem_seen = false;
-    bool server_name_seen = false;
-    bool verify_name_seen = false;
-    bool client_identity_ref_seen = false;
-    for (const auto &entry: value.as_object()) {
-        const std::string path = child_path(field, entry.key);
-        bool *seen = nullptr;
-        if (entry.key == "generation") {
-            seen = &generation_seen;
-        } else if (entry.key == "verification") {
-            seen = &verification_seen;
-        } else if (entry.key == "ca_pem") {
-            seen = &ca_pem_seen;
-        } else if (entry.key == "server_name") {
-            seen = &server_name_seen;
-        } else if (entry.key == "verify_name") {
-            seen = &verify_name_seen;
-        } else if (entry.key == "client_identity_ref") {
-            seen = &client_identity_ref_seen;
-        } else {
-            return invalid_field(path, "unknown upstream_tls field");
-        }
-        if (*seen) {
-            return invalid_field(path, "duplicate upstream_tls field");
-        }
-        *seen = true;
-
-        if (entry.key == "generation") {
-            if (!entry.value.is_integer() || entry.value.as_integer() <= 0) {
-                return invalid_field(path, "generation must be a positive integer");
-            }
-            result.generation = static_cast<std::uint64_t>(entry.value.as_integer());
-        } else if (entry.key == "verification") {
-            if (!entry.value.is_text()) {
-                return invalid_field(path, "verification must be an enum name");
-            }
-            const std::string_view mode = entry.value.as_text();
-            if (mode == "INHERIT") {
-                result.verification = UpstreamTlsVerificationMode::Inherit;
-            } else if (mode == "LEGACY_INSECURE") {
-                result.verification = UpstreamTlsVerificationMode::LegacyInsecure;
-            } else if (mode == "SYSTEM_CA") {
-                result.verification = UpstreamTlsVerificationMode::SystemCa;
-            } else if (mode == "CUSTOM_CA") {
-                result.verification = UpstreamTlsVerificationMode::CustomCa;
-            } else {
-                return invalid_field(path, "unknown upstream TLS verification mode");
-            }
-        } else {
-            std::optional<std::string> *output = entry.key == "ca_pem"        ? &result.ca_pem
-                                                 : entry.key == "server_name" ? &result.server_name
-                                                 : entry.key == "verify_name" ? &result.verify_name
-                                                                              : &result.client_identity_ref;
-            if (entry.value.is_null()) {
-                output->reset();
-            } else if (entry.value.is_text()) {
-                output->emplace(entry.value.as_text());
-            } else {
-                return invalid_field(path, "upstream TLS string field must be a string or null");
-            }
-        }
+    static constexpr StructDecodePolicy kPolicy{
+            .unknown = UnknownFieldMode::Ignore,
+            .duplicate = DuplicateFieldMode::LastWins,
+            .expected_object_message = "expected body object or null",
+    };
+    RouteBodyConfig body;
+    if (!decode_struct(ctx, body, kPolicy, optional_field<&RouteBodyConfig::type, "type">(decode_body_type),
+                       optional_field<&RouteBodyConfig::content, "content">(decode_nullable_java_string))) {
+        return false;
     }
-    if (!generation_seen) {
-        return invalid_field(child_path(field, "generation"), "generation is required");
-    }
-    return std::optional<RouteUpstreamTlsConfig>(std::move(result));
+    out = std::move(body);
+    return true;
 }
 
-DecodeResult<RouteConfig> route_config(const AccessJsonValue &value, std::string_view field,
-                                       const ProjectRouteLimits &limits) {
-    if (!value.is_object()) {
-        return invalid_field(field, "expected route object");
+bool decode_positive_uint64(JsonDecodeContext &ctx, std::uint64_t &out) {
+    if (!ctx.is_integer() || ctx.current_token()->inum <= 0) {
+        return ctx.invalid_field("generation must be a positive integer");
     }
-
-    RouteConfig result;
-    for (const auto &entry: value.as_object()) {
-        const std::string path = child_path(field, entry.key);
-        if (entry.key == "path") {
-            auto decoded = nullable_java_string(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.path = std::move(*decoded);
-        } else if (entry.key == "method") {
-            auto decoded = nullable_java_string(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.method = std::move(*decoded);
-        } else if (entry.key == "type") {
-            auto decoded = java_enum<RouteType>(
-                    entry.value, path,
-                    {{"PROXY", RouteType::Proxy}, {"RESPONSE", RouteType::Response}, {"SCRIPT", RouteType::Script}});
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.type = *decoded;
-        } else if (entry.key == "service") {
-            auto decoded = nullable_java_string(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.service = std::move(*decoded);
-        } else if (entry.key == "cluster") {
-            auto decoded = nullable_java_string(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.cluster = std::move(*decoded);
-        } else if (entry.key == "addresses") {
-            auto decoded = string_set(entry.value, path, limits.max_addresses_per_route);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.addresses = std::move(*decoded);
-        } else if (entry.key == "condition") {
-            auto decoded = nullable_java_string(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.condition = std::move(*decoded);
-        } else if (entry.key == "proxy_headers") {
-            auto decoded = string_map(entry.value, path, limits);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.proxy_headers = std::move(*decoded);
-        } else if (entry.key == "response_headers") {
-            auto decoded = string_map(entry.value, path, limits);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.response_headers = std::move(*decoded);
-        } else if (entry.key == "context") {
-            auto decoded = string_map(entry.value, path, limits);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.context = std::move(*decoded);
-        } else if (entry.key == "rewrite") {
-            auto decoded = nullable_java_string(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.rewrite = std::move(*decoded);
-        } else if (entry.key == "status") {
-            auto decoded = java_int32(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.status = *decoded;
-        } else if (entry.key == "body") {
-            auto decoded = route_body(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.body = std::move(*decoded);
-        } else if (entry.key == "gzip") {
-            auto decoded = response_gzip(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.gzip = *decoded;
-        } else if (entry.key == "timeout") {
-            auto decoded = duration_millis(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.timeout_millis = *decoded;
-        } else if (entry.key == "max_client_body_size") {
-            auto decoded = data_size(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.max_client_body_size = *decoded;
-        } else if (entry.key == "max_proxy_body_size") {
-            auto decoded = data_size(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.max_proxy_body_size = *decoded;
-        } else if (entry.key == "websocket_timeout") {
-            auto decoded = duration_millis(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.websocket_timeout_millis = *decoded;
-        } else if (entry.key == "edge_function_body") {
-            auto decoded = nullable_java_bool(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.edge_function_body = *decoded;
-        } else if (entry.key == "flush") {
-            auto decoded = nullable_java_bool(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.flush = *decoded;
-        } else if (entry.key == "allows") {
-            auto decoded = string_set(entry.value, path, limits.max_cidrs_per_route);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.allows = std::move(*decoded);
-        } else if (entry.key == "script") {
-            auto decoded = nullable_java_string(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.script = std::move(*decoded);
-        } else if (entry.key == "upstream_tls") {
-            auto decoded = route_upstream_tls(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.upstream_tls = std::move(*decoded);
-        }
-    }
-    return result;
+    out = static_cast<std::uint64_t>(ctx.current_token()->inum);
+    return true;
 }
 
-DecodeResult<std::optional<std::vector<std::optional<RouteConfig>>>>
-route_list(const AccessJsonValue &value, std::string_view field, const ProjectRouteLimits &limits) {
-    if (value.is_null()) {
-        return std::optional<std::vector<std::optional<RouteConfig>>>{};
+bool decode_upstream_tls_verification(JsonDecodeContext &ctx, UpstreamTlsVerificationMode &out) {
+    if (!ctx.is_text()) {
+        return ctx.invalid_field("verification must be an enum name");
     }
-    if (!value.is_array()) {
-        return invalid_field(field, "expected array or null");
+    const std::string_view mode = ctx.current_token()->view;
+    if (mode == "INHERIT") {
+        out = UpstreamTlsVerificationMode::Inherit;
+        return true;
+    }
+    if (mode == "LEGACY_INSECURE") {
+        out = UpstreamTlsVerificationMode::LegacyInsecure;
+        return true;
+    }
+    if (mode == "SYSTEM_CA") {
+        out = UpstreamTlsVerificationMode::SystemCa;
+        return true;
+    }
+    if (mode == "CUSTOM_CA") {
+        out = UpstreamTlsVerificationMode::CustomCa;
+        return true;
+    }
+    return ctx.invalid_field("unknown upstream TLS verification mode");
+}
+
+bool decode_upstream_tls_string(JsonDecodeContext &ctx, std::optional<std::string> &out) {
+    if (ctx.is_null()) {
+        out.reset();
+        return true;
+    }
+    if (ctx.is_text()) {
+        out.emplace(ctx.current_token()->view);
+        return true;
+    }
+    return ctx.invalid_field("upstream TLS string field must be a string or null");
+}
+
+bool decode_optional_route_upstream_tls(JsonDecodeContext &ctx, std::optional<RouteUpstreamTlsConfig> &out) {
+    if (ctx.is_null()) {
+        out.reset();
+        return true;
+    }
+
+    static constexpr StructDecodePolicy kPolicy{
+            .unknown = UnknownFieldMode::Reject,
+            .duplicate = DuplicateFieldMode::Reject,
+            .expected_object_message = "expected upstream_tls object or null",
+            .unknown_field_message = "unknown upstream_tls field",
+            .duplicate_field_message = "duplicate upstream_tls field",
+    };
+    RouteUpstreamTlsConfig tls;
+    if (!decode_struct(
+                ctx, tls, kPolicy,
+                required_field<&RouteUpstreamTlsConfig::generation, "generation">(decode_positive_uint64,
+                                                                                  "generation is required"),
+                optional_field<&RouteUpstreamTlsConfig::verification, "verification">(decode_upstream_tls_verification),
+                optional_field<&RouteUpstreamTlsConfig::ca_pem, "ca_pem">(decode_upstream_tls_string),
+                optional_field<&RouteUpstreamTlsConfig::server_name, "server_name">(decode_upstream_tls_string),
+                optional_field<&RouteUpstreamTlsConfig::verify_name, "verify_name">(decode_upstream_tls_string),
+                optional_field<&RouteUpstreamTlsConfig::client_identity_ref, "client_identity_ref">(
+                        decode_upstream_tls_string))) {
+        return false;
+    }
+    out = std::move(tls);
+    return true;
+}
+
+bool decode_route_type(JsonDecodeContext &ctx, std::optional<RouteType> &out) {
+    return decode_java_enum<RouteType>(
+            ctx, out, {{"PROXY", RouteType::Proxy}, {"RESPONSE", RouteType::Response}, {"SCRIPT", RouteType::Script}});
+}
+
+bool decode_route_config(JsonDecodeContext &ctx, RouteConfig &out, const ProjectRouteLimits &limits) {
+    static constexpr StructDecodePolicy kPolicy{
+            .unknown = UnknownFieldMode::Ignore,
+            .duplicate = DuplicateFieldMode::LastWins,
+            .expected_object_message = "expected route object",
+    };
+    const auto headers = [&limits](JsonDecodeContext &c, StringConfigMap &v) {
+        return decode_string_map(c, v, limits);
+    };
+    const auto addresses = [&limits](JsonDecodeContext &c, NullableStringSet &v) {
+        return decode_string_set(c, v, limits.max_addresses_per_route);
+    };
+    const auto allows = [&limits](JsonDecodeContext &c, NullableStringSet &v) {
+        return decode_string_set(c, v, limits.max_cidrs_per_route);
+    };
+
+    return decode_struct(
+            ctx, out, kPolicy, optional_field<&RouteConfig::path, "path">(decode_nullable_java_string),
+            optional_field<&RouteConfig::method, "method">(decode_nullable_java_string),
+            optional_field<&RouteConfig::type, "type">(decode_route_type),
+            optional_field<&RouteConfig::service, "service">(decode_nullable_java_string),
+            optional_field<&RouteConfig::cluster, "cluster">(decode_nullable_java_string),
+            optional_field<&RouteConfig::addresses, "addresses">(addresses),
+            optional_field<&RouteConfig::condition, "condition">(decode_nullable_java_string),
+            optional_field<&RouteConfig::proxy_headers, "proxy_headers">(headers),
+            optional_field<&RouteConfig::response_headers, "response_headers">(headers),
+            optional_field<&RouteConfig::context, "context">(headers),
+            optional_field<&RouteConfig::rewrite, "rewrite">(decode_nullable_java_string),
+            optional_field<&RouteConfig::status, "status">(decode_java_int32),
+            optional_field<&RouteConfig::body, "body">(decode_optional_route_body),
+            optional_field<&RouteConfig::gzip, "gzip">(decode_optional_response_gzip),
+            optional_field<&RouteConfig::timeout_millis, "timeout">(decode_duration_millis),
+            optional_field<&RouteConfig::max_client_body_size, "max_client_body_size">(decode_data_size),
+            optional_field<&RouteConfig::max_proxy_body_size, "max_proxy_body_size">(decode_data_size),
+            optional_field<&RouteConfig::websocket_timeout_millis, "websocket_timeout">(decode_duration_millis),
+            optional_field<&RouteConfig::edge_function_body, "edge_function_body">(decode_nullable_java_bool),
+            optional_field<&RouteConfig::flush, "flush">(decode_nullable_java_bool),
+            optional_field<&RouteConfig::allows, "allows">(allows),
+            optional_field<&RouteConfig::script, "script">(decode_nullable_java_string),
+            optional_field<&RouteConfig::upstream_tls, "upstream_tls">(decode_optional_route_upstream_tls));
+}
+
+bool decode_route_list(JsonDecodeContext &ctx, std::optional<std::vector<std::optional<RouteConfig>>> &out,
+                       const ProjectRouteLimits &limits) {
+    if (ctx.is_null()) {
+        out.reset();
+        return true;
     }
 
     std::vector<std::optional<RouteConfig>> routes;
-    const json::JsonArray<AccessJsonValue> &array = value.as_array();
-    if (array.size() > limits.max_routes) {
-        return limit_exceeded(field, "route count exceeds the configured limit");
+    const bool ok = decode_array_elements(ctx, limits.max_routes, "expected array or null",
+                                          "route count exceeds the configured limit", [&](std::size_t) -> bool {
+                                              if (ctx.is_null()) {
+                                                  routes.emplace_back();
+                                                  return true;
+                                              }
+                                              RouteConfig route;
+                                              if (!decode_route_config(ctx, route, limits)) {
+                                                  return false;
+                                              }
+                                              routes.emplace_back(std::move(route));
+                                              return true;
+                                          });
+    if (!ok) {
+        return false;
     }
-    routes.reserve(array.size());
-    for (std::size_t i = 0; i < array.size(); ++i) {
-        if (array[i].is_null()) {
-            routes.emplace_back();
-            continue;
-        }
-        auto decoded = route_config(array[i], index_path(field, i), limits);
-        if (!decoded) {
-            return std::unexpected(std::move(decoded.error()));
-        }
-        routes.emplace_back(std::move(*decoded));
-    }
-    return std::optional<std::vector<std::optional<RouteConfig>>>(std::move(routes));
+    out = std::move(routes);
+    return true;
 }
 
-DecodeResult<std::uint8_t> net_mask(const AccessJsonValue &value, std::string_view field) {
-    if (value.is_null()) {
-        return invalid_field(field, "Java HostStrategy.setNet rejects null");
+bool decode_https_strategy(JsonDecodeContext &ctx, std::optional<HttpsStrategy> &out) {
+    return decode_java_enum<HttpsStrategy>(ctx, out,
+                                           {{"S_NOT_MUST", HttpsStrategy::NotRequired},
+                                            {"S_301", HttpsStrategy::Redirect301},
+                                            {"S_302", HttpsStrategy::Redirect302},
+                                            {"S_307", HttpsStrategy::Redirect307},
+                                            {"S_308", HttpsStrategy::Redirect308}});
+}
+
+bool decode_net_mask(JsonDecodeContext &ctx, std::uint8_t &out) {
+    if (ctx.is_null()) {
+        return ctx.invalid_field("Java HostStrategy.setNet rejects null");
     }
-    auto decoded = java_string(value, field);
-    if (!decoded) {
-        return std::unexpected(std::move(decoded.error()));
+    std::string decoded;
+    if (!decode_java_string(ctx, decoded)) {
+        return false;
     }
 
     std::uint8_t result = 0;
-    std::string_view text = *decoded;
+    const std::string_view text = decoded;
     std::size_t offset = 0;
     while (true) {
         const std::size_t separator = text.find(',', offset);
@@ -353,43 +243,24 @@ DecodeResult<std::uint8_t> net_mask(const AccessJsonValue &value, std::string_vi
         } else if (item == "S_CUSTOM") {
             result |= kNetCustom;
         } else {
-            return invalid_field(field, "unknown HostStrategy net enum");
+            return ctx.invalid_field("unknown HostStrategy net enum");
         }
         if (separator == std::string_view::npos) {
-            return result;
+            out = result;
+            return true;
         }
         offset = separator + 1;
     }
 }
 
-DecodeResult<HostStrategyConfig> host_strategy(const AccessJsonValue &value, std::string_view field) {
-    if (!value.is_object()) {
-        return invalid_field(field, "expected HostStrategy object");
-    }
-
-    HostStrategyConfig result;
-    for (const auto &entry: value.as_object()) {
-        const std::string path = child_path(field, entry.key);
-        if (entry.key == "https") {
-            auto decoded = java_enum<HttpsStrategy>(entry.value, path,
-                                                    {{"S_NOT_MUST", HttpsStrategy::NotRequired},
-                                                     {"S_301", HttpsStrategy::Redirect301},
-                                                     {"S_302", HttpsStrategy::Redirect302},
-                                                     {"S_307", HttpsStrategy::Redirect307},
-                                                     {"S_308", HttpsStrategy::Redirect308}});
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.https = *decoded;
-        } else if (entry.key == "net") {
-            auto decoded = net_mask(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.net_mask = *decoded;
-        }
-    }
-    return result;
+bool decode_host_strategy(JsonDecodeContext &ctx, HostStrategyConfig &out) {
+    static constexpr StructDecodePolicy kPolicy{
+            .unknown = UnknownFieldMode::Ignore,
+            .duplicate = DuplicateFieldMode::LastWins,
+            .expected_object_message = "expected HostStrategy object",
+    };
+    return decode_struct(ctx, out, kPolicy, optional_field<&HostStrategyConfig::https, "https">(decode_https_strategy),
+                         optional_field<&HostStrategyConfig::net_mask, "net">(decode_net_mask));
 }
 
 void set_host_entry(std::vector<HostConfigEntry> &entries, std::string pattern,
@@ -403,59 +274,55 @@ void set_host_entry(std::vector<HostConfigEntry> &entries, std::string pattern,
     entries.push_back(HostConfigEntry{.pattern = std::move(pattern), .strategy = std::move(strategy)});
 }
 
-DecodeResult<std::optional<std::vector<HostConfigEntry>>> host_map(const AccessJsonValue &value, std::string_view field,
-                                                                   const ProjectRouteLimits &limits) {
-    if (value.is_null()) {
-        return std::optional<std::vector<HostConfigEntry>>{};
-    }
-    if (!value.is_object()) {
-        return invalid_field(field, "expected object or null");
-    }
-    if (value.as_object().size() > limits.max_hosts) {
-        return limit_exceeded(field, "host count exceeds the configured limit");
+bool decode_host_map(JsonDecodeContext &ctx, std::optional<std::vector<HostConfigEntry>> &out,
+                     const ProjectRouteLimits &limits) {
+    if (ctx.is_null()) {
+        out.reset();
+        return true;
     }
 
     std::vector<HostConfigEntry> hosts;
-    for (const auto &entry: value.as_object()) {
-        const std::string path = child_path(field, entry.key);
-        std::optional<HostStrategyConfig> strategy;
-        if (!entry.value.is_null()) {
-            auto decoded = host_strategy(entry.value, path);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            strategy.emplace(std::move(*decoded));
+    std::size_t entry_count = 0;
+    const bool ok = decode_object_entries(ctx, "expected object or null", [&](std::string_view key) -> bool {
+        if (entry_count >= limits.max_hosts) {
+            return ctx.limit_exceeded("host count exceeds the configured limit");
         }
-        set_host_entry(hosts, std::string(entry.key), std::move(strategy));
+        ++entry_count;
+        JsonDecodeContext::FieldScope scope(ctx, key);
+        std::optional<HostStrategyConfig> strategy;
+        if (!ctx.is_null()) {
+            HostStrategyConfig decoded;
+            if (!decode_host_strategy(ctx, decoded)) {
+                return false;
+            }
+            strategy.emplace(std::move(decoded));
+        }
+        set_host_entry(hosts, std::string(key), std::move(strategy));
+        return true;
+    });
+    if (!ok) {
+        return false;
     }
-    return std::optional<std::vector<HostConfigEntry>>(std::move(hosts));
+    out = std::move(hosts);
+    return true;
 }
 
-DecodeResult<ProjectConfig> project_config(const json::JsonObject<AccessJsonValue> &object,
-                                           const ProjectRouteLimits &limits) {
-    ProjectConfig result;
-    for (const auto &entry: object) {
-        if (entry.key == "version") {
-            auto decoded = java_int32(entry.value, "version");
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.version = *decoded;
-        } else if (entry.key == "host") {
-            auto decoded = host_map(entry.value, "host", limits);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.hosts = std::move(*decoded);
-        } else if (entry.key == "routes") {
-            auto decoded = route_list(entry.value, "routes", limits);
-            if (!decoded) {
-                return std::unexpected(std::move(decoded.error()));
-            }
-            result.routes = std::move(*decoded);
-        }
-    }
-    return result;
+bool decode_project_config(JsonDecodeContext &ctx, ProjectConfig &out, const ProjectRouteLimits &limits) {
+    static constexpr StructDecodePolicy kPolicy{
+            .unknown = UnknownFieldMode::Ignore,
+            .duplicate = DuplicateFieldMode::LastWins,
+            .expected_object_message = "project configuration must be an object or null",
+    };
+    const auto hosts = [&limits](JsonDecodeContext &c, std::optional<std::vector<HostConfigEntry>> &v) {
+        return decode_host_map(c, v, limits);
+    };
+    const auto routes = [&limits](JsonDecodeContext &c, std::optional<std::vector<std::optional<RouteConfig>>> &v) {
+        return decode_route_list(c, v, limits);
+    };
+
+    return decode_struct(ctx, out, kPolicy, optional_field<&ProjectConfig::version, "version">(decode_java_int32),
+                         optional_field<&ProjectConfig::hosts, "host">(hosts),
+                         optional_field<&ProjectConfig::routes, "routes">(routes));
 }
 
 } // namespace
@@ -469,29 +336,20 @@ ProjectConfigResult parse_project_config(std::string_view content, const AccessC
                                                          "project route payload exceeds the configured byte limit"));
     }
 
-    mem::BufPool pool;
-    json::JsonParser parser;
-    auto root = config_detail::parse_access_json(content, pool, parser);
-    if (!root) {
-        return std::unexpected(std::move(root.error()));
+    ProjectConfig config;
+    auto parsed = parse_json_object_or_null(
+            content, "project configuration must be an object or null",
+            [&](JsonDecodeContext &ctx) { return decode_project_config(ctx, config, limits.project_route); });
+    if (!parsed) {
+        return std::unexpected(std::move(parsed.error()));
     }
-    if (root->is_null()) {
+    if (!*parsed) {
         return std::optional<ProjectConfig>{};
     }
-    if (!root->is_object()) {
-        return std::unexpected(config_detail::make_error(AccessConfigErrorCode::InvalidRoot, {},
-                                                         "project configuration must be an object or null"));
-    }
-
-    auto decoded = project_config(root->as_object(), limits.project_route);
-    if (!decoded) {
-        return std::unexpected(std::move(decoded.error()));
-    }
-    auto within_limits = validate_project_config_limits(*decoded, limits);
-    if (!within_limits) {
+    if (auto within_limits = validate_project_config_limits(config, limits); !within_limits) {
         return std::unexpected(std::move(within_limits.error()));
     }
-    return std::optional<ProjectConfig>(std::move(*decoded));
+    return std::optional<ProjectConfig>(std::move(config));
 }
 
 } // namespace fiber::access_server

@@ -195,6 +195,22 @@ TEST(EdgeFunctionConfigCodec, UnknownFieldsRejected) {
               "functions[0].mounts");
 }
 
+TEST(EdgeFunctionConfigCodec, DuplicateFieldsRejected) {
+    const AccessConfigError dup_version = parse_error(R"({"version": 1, "version": 2})");
+    EXPECT_EQ(dup_version.code, AccessConfigErrorCode::InvalidField);
+    EXPECT_EQ(dup_version.field, "version");
+
+    const AccessConfigError dup_ratio = parse_error(index_json(
+            "1", function_json("waf", kValidSha256, R"("projects": {"include": ["*"]}, "ratio": 100, "ratio": 200)")));
+    EXPECT_EQ(dup_ratio.code, AccessConfigErrorCode::InvalidField);
+    EXPECT_EQ(dup_ratio.field, "functions[0].ratio");
+
+    const AccessConfigError dup_include = parse_error(
+            index_json("1", function_json("waf", kValidSha256, R"("projects": {"include": ["a"], "include": ["b"]})")));
+    EXPECT_EQ(dup_include.code, AccessConfigErrorCode::InvalidField);
+    EXPECT_EQ(dup_include.field, "functions[0].projects.include");
+}
+
 TEST(EdgeFunctionConfigCodec, InvalidFunctionNamesRejected) {
     for (const std::string name: {std::string("WAF"), std::string("-waf"), std::string("waf-"), std::string("wa f"),
                                   std::string("waf_x"), std::string(65, 'a'), std::string("中文")}) {
