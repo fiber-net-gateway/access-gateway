@@ -200,6 +200,15 @@ fiber_add_app(access_server
     LIBRARIES
         access_server_runtime)
 
+# idc-access-server（idc-domain.md §3.3）：机房内域名数据面，仅 plain HTTP；
+# 启动期校验 TLS_ENABLED=false + PLAIN_LISTEN_ENABLED=true，误配即失败；其余复用 access_server_runtime
+fiber_add_app(idc_access_server
+    OUTPUT_NAME idc-access-server
+    SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/src/idc_main.cpp"
+    LIBRARIES
+        access_server_runtime)
+
 fiber_add_app(access_server_boss
     OUTPUT_NAME access-server-boss
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/boss_main.cpp"
