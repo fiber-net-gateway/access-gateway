@@ -13,6 +13,9 @@
 #include <utility>
 #include <vector>
 
+#include <dirent.h>
+#include <sys/stat.h>
+
 #include <openssl/evp.h>
 
 namespace fiber::access_server {
@@ -47,20 +50,34 @@ namespace {
     return ext == ".json" || is_yaml_extension(ext);
 }
 
+// Path status and directory enumeration go through POSIX stat/opendir/readdir
+// instead of std::filesystem: libc++'s filesystem operations translation unit
+// (status/is_directory/file_size/directory_iterator) references
+// copy_file_range@GLIBC_2.27, which the CentOS 7 gateways (glibc 2.17) cannot
+// load even when copy_file itself is never called. std::filesystem::path stays
+// for pure string manipulation.
+struct DirectoryHandle {
+    DIR *handle = nullptr;
+
+    ~DirectoryHandle() {
+        if (handle != nullptr) {
+            closedir(handle);
+        }
+    }
+};
+
+[[nodiscard]] common::IoErr errno_io_err() noexcept { return common::io_err_from_errno(errno); }
+
 [[nodiscard]] std::expected<std::string, LocalFileConfigError> read_bounded_file(const std::filesystem::path &path,
                                                                                  std::size_t max_bytes) {
-    std::error_code ec;
-    const auto status = std::filesystem::status(path, ec);
-    if (ec) {
-        return file_error(common::io_err_from_errno(ec.value()), path.string(), "failed to stat configuration file");
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+        return file_error(errno_io_err(), path.string(), "failed to stat configuration file");
     }
-    if (!std::filesystem::is_regular_file(status)) {
+    if (!S_ISREG(st.st_mode)) {
         return file_error(common::IoErr::Invalid, path.string(), "configuration path is not a regular file");
     }
-    const auto size = std::filesystem::file_size(path, ec);
-    if (ec) {
-        return file_error(common::io_err_from_errno(ec.value()), path.string(), "failed to inspect file size");
-    }
+    const auto size = static_cast<std::uintmax_t>(st.st_size);
     if (size > max_bytes) {
         return file_error(common::IoErr::Invalid, path.string(), "configuration file exceeds maximum allowed bytes");
     }
@@ -147,11 +164,10 @@ find_unique_candidate(const std::filesystem::path &root, const std::vector<Candi
                       std::string_view resource_name) {
     std::optional<CandidateMatch> matched;
     for (const auto &candidate: candidates) {
-        std::error_code ec;
-        if (!std::filesystem::exists(candidate.path, ec)) {
-            if (ec) {
-                return file_error(common::io_err_from_errno(ec.value()), candidate.path.string(),
-                                  "failed to inspect configuration path");
+        struct stat st{};
+        if (::stat(candidate.path.c_str(), &st) != 0) {
+            if (errno != ENOENT) {
+                return file_error(errno_io_err(), candidate.path.string(), "failed to inspect configuration path");
             }
             continue;
         }
@@ -203,34 +219,36 @@ load_optional_structured_resource(const std::filesystem::path &root, std::string
 [[nodiscard]] std::expected<void, LocalFileConfigError>
 scan_route_directory(const std::filesystem::path &routes_dir, const LocalFileConfigLayout &layout,
                      std::map<std::string, std::filesystem::path, std::less<>> &project_files) {
-    std::error_code ec;
-    if (!std::filesystem::exists(routes_dir, ec)) {
-        if (ec) {
-            return file_error(common::io_err_from_errno(ec.value()), routes_dir.string(),
-                              "failed to inspect routes directory");
+    struct stat dir_st{};
+    if (::stat(routes_dir.c_str(), &dir_st) != 0) {
+        if (errno != ENOENT) {
+            return file_error(errno_io_err(), routes_dir.string(), "failed to inspect routes directory");
         }
         return {};
     }
-    if (!std::filesystem::is_directory(routes_dir, ec)) {
+    if (!S_ISDIR(dir_st.st_mode)) {
         return file_error(common::IoErr::Invalid, routes_dir.string(), "routes path is not a directory");
     }
-    std::filesystem::directory_iterator it(routes_dir, ec);
-    if (ec) {
-        return file_error(common::io_err_from_errno(ec.value()), routes_dir.string(),
-                          "failed to open routes directory");
+    DirectoryHandle directory{::opendir(routes_dir.c_str())};
+    if (directory.handle == nullptr) {
+        return file_error(errno_io_err(), routes_dir.string(), "failed to open routes directory");
     }
     std::size_t entries = 0;
-    for (; it != std::filesystem::directory_iterator(); it.increment(ec)) {
-        if (ec) {
-            return file_error(common::io_err_from_errno(ec.value()), routes_dir.string(),
-                              "failed to enumerate routes directory");
+    for (;;) {
+        errno = 0;
+        const dirent *entry = ::readdir(directory.handle);
+        if (entry == nullptr) {
+            if (errno != 0) {
+                return file_error(errno_io_err(), routes_dir.string(), "failed to enumerate routes directory");
+            }
+            break;
         }
         if (++entries > layout.max_directory_entries) {
             return file_error(common::IoErr::Invalid, routes_dir.string(),
                               "routes directory exceeds maximum entry limit");
         }
-        const std::filesystem::path entry_path = it->path();
-        const std::string filename = entry_path.filename().string();
+        const std::string filename(entry->d_name);
+        const std::filesystem::path entry_path = routes_dir / filename;
         if (filename.empty() || filename.front() == '.') {
             continue;
         }
@@ -256,24 +274,26 @@ scan_route_directory(const std::filesystem::path &routes_dir, const LocalFileCon
 scan_root_route_files(const std::filesystem::path &root, const LocalFileConfigLayout &layout,
                       std::map<std::string, std::filesystem::path, std::less<>> &project_files,
                       std::map<std::string, std::filesystem::path, std::less<>> &script_files) {
-    std::error_code ec;
-    std::filesystem::directory_iterator it(root, ec);
-    if (ec) {
-        return file_error(common::io_err_from_errno(ec.value()), root.string(),
-                          "failed to open configuration directory");
+    DirectoryHandle directory{::opendir(root.c_str())};
+    if (directory.handle == nullptr) {
+        return file_error(errno_io_err(), root.string(), "failed to open configuration directory");
     }
     std::size_t entries = 0;
-    for (; it != std::filesystem::directory_iterator(); it.increment(ec)) {
-        if (ec) {
-            return file_error(common::io_err_from_errno(ec.value()), root.string(),
-                              "failed to enumerate configuration directory");
+    for (;;) {
+        errno = 0;
+        const dirent *entry = ::readdir(directory.handle);
+        if (entry == nullptr) {
+            if (errno != 0) {
+                return file_error(errno_io_err(), root.string(), "failed to enumerate configuration directory");
+            }
+            break;
         }
         if (++entries > layout.max_directory_entries) {
             return file_error(common::IoErr::Invalid, root.string(),
                               "configuration directory exceeds maximum entry limit");
         }
-        const std::filesystem::path entry_path = it->path();
-        const std::string filename = entry_path.filename().string();
+        const std::string filename(entry->d_name);
+        const std::filesystem::path entry_path = root / filename;
         if (filename.empty() || filename.front() == '.') {
             continue;
         }
@@ -318,34 +338,36 @@ scan_root_route_files(const std::filesystem::path &root, const LocalFileConfigLa
 [[nodiscard]] std::expected<void, LocalFileConfigError>
 scan_edge_function_scripts(const std::filesystem::path &scripts_dir, const LocalFileConfigLayout &layout,
                            std::map<std::string, std::filesystem::path, std::less<>> &script_files) {
-    std::error_code ec;
-    if (!std::filesystem::exists(scripts_dir, ec)) {
-        if (ec) {
-            return file_error(common::io_err_from_errno(ec.value()), scripts_dir.string(),
-                              "failed to inspect edge-functions directory");
+    struct stat dir_st{};
+    if (::stat(scripts_dir.c_str(), &dir_st) != 0) {
+        if (errno != ENOENT) {
+            return file_error(errno_io_err(), scripts_dir.string(), "failed to inspect edge-functions directory");
         }
         return {};
     }
-    if (!std::filesystem::is_directory(scripts_dir, ec)) {
+    if (!S_ISDIR(dir_st.st_mode)) {
         return file_error(common::IoErr::Invalid, scripts_dir.string(), "edge-functions path is not a directory");
     }
-    std::filesystem::directory_iterator it(scripts_dir, ec);
-    if (ec) {
-        return file_error(common::io_err_from_errno(ec.value()), scripts_dir.string(),
-                          "failed to open edge-functions directory");
+    DirectoryHandle directory{::opendir(scripts_dir.c_str())};
+    if (directory.handle == nullptr) {
+        return file_error(errno_io_err(), scripts_dir.string(), "failed to open edge-functions directory");
     }
     std::size_t entries = 0;
-    for (; it != std::filesystem::directory_iterator(); it.increment(ec)) {
-        if (ec) {
-            return file_error(common::io_err_from_errno(ec.value()), scripts_dir.string(),
-                              "failed to enumerate edge-functions directory");
+    for (;;) {
+        errno = 0;
+        const dirent *entry = ::readdir(directory.handle);
+        if (entry == nullptr) {
+            if (errno != 0) {
+                return file_error(errno_io_err(), scripts_dir.string(), "failed to enumerate edge-functions directory");
+            }
+            break;
         }
         if (++entries > layout.max_directory_entries) {
             return file_error(common::IoErr::Invalid, scripts_dir.string(),
                               "edge-functions directory exceeds maximum entry limit");
         }
-        const std::filesystem::path entry_path = it->path();
-        const std::string filename = entry_path.filename().string();
+        const std::string filename(entry->d_name);
+        const std::filesystem::path entry_path = scripts_dir / filename;
         if (filename.empty() || filename.front() == '.') {
             continue;
         }
@@ -373,12 +395,12 @@ std::expected<LocalFileConfigSnapshot, LocalFileConfigError> LocalFileConfigSour
         return file_error(common::IoErr::Invalid, directory_, "configuration directory path must not be empty");
     }
     const std::filesystem::path root(directory_);
-    std::error_code ec;
-    if (!std::filesystem::exists(root, ec)) {
-        const common::IoErr io_error = ec ? common::io_err_from_errno(ec.value()) : common::IoErr::NotFound;
+    struct stat root_st{};
+    if (::stat(root.c_str(), &root_st) != 0) {
+        const common::IoErr io_error = errno == ENOENT ? common::IoErr::NotFound : errno_io_err();
         return file_error(io_error, directory_, "configuration directory does not exist");
     }
-    if (!std::filesystem::is_directory(root, ec)) {
+    if (!S_ISDIR(root_st.st_mode)) {
         return file_error(common::IoErr::Invalid, directory_, "configuration path is not a directory");
     }
 
