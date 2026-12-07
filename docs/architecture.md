@@ -178,24 +178,22 @@ flowchart TD
     D -- 命中 --> F{Host 策略}
     F -- X-Entry 不允许 --> E2[403 ENTRY_ERROR]
     F -- 需要 HTTPS --> E3[301/302/307/308]
-    F -- 通过 --> G[request_head 边缘函数]
+    F -- 通过 --> G[边缘函数（含按需 $req.body 前缀缓冲）]
     G -- 已写出响应 --> Z[结束]
     G -- 放行 --> H{路由匹配：Path → Method → Condition}
     H -- 未命中 --> E4[404 URL_NOT_MATCHED]
     H -- 命中 --> I{Route 策略}
     I -- 请求体超限 --> E5[413 REQ_BODY_TOO_LARGE]
     I -- CIDR 拒绝 --> E6[403 NOT_ALLOW_IP]
-    I -- 通过 --> J[request_body 边缘函数]
-    J -- 已写出响应 --> Z
-    J -- 放行 --> K[响应压缩协商]
-    K --> L[执行 RESPONSE / PROXY / SCRIPT]
+    I -- 通过 --> K[响应压缩协商]
+    K --> L[执行 RESPONSE / PROXY / SCRIPT（优先重放已缓冲前缀）]
 ```
 
 顺序背后的取舍：
 
 - **网络边界先于应用逻辑。** 入口和 HTTPS 判定在任何脚本之前完成，边缘函数出错不会影响这些判定。
-- **边缘函数在路由之前。** 扫描器常打不存在的路径，放在路由之前才能保护这些路径。未命中 Host 的请求无法定位到项目，直接返回 404，不进入函数。
-- **请求体只在必要时读取。** 只有 `request_body` 函数、且路由显式选择开启时才缓冲请求体，其余情况请求体直接流式转发。
+- **边缘函数在路由之前统一执行。** 扫描器常打不存在的路径，放在路由之前才能保护这些路径。未命中 Host 的请求无法定位到项目，直接返回 404，不进入函数。
+- **请求体只在求值 `$req.body` 时按需读取。** 边缘函数未求值 `$req.body` 时零请求体 I/O；首次求值时最多缓冲有界前缀（默认 10 KiB，由 `ACCESS_SERVER_EDGE_FUNCTION_BODY_PREFIX_BYTES` 配置），并在后续 PROXY / SCRIPT / RESPONSE 路径中优先重放前缀、再无缝拼接未读尾部。
 
 ## 6. 路由匹配
 
@@ -252,9 +250,9 @@ SNI 选择器完全由证书内容派生，不存在第二份人工绑定，所�
 
 函数的权限被编译期收紧：只读请求、不可发起上游调用、不可改写请求，未注册的函数名直接编译失败。脚本方言没有 `while`、递归和用户函数，唯一的循环是遍历有限容器；`strings.match` 基于 RE2，没有回溯炸弹。VM 本身没有指令预算，这些静态限制是当前的主要防线。
 
-### 9.4 请求体阶段
+### 9.4 请求体按需检测（`$req.body` 异步常量）
 
-`request_body` 函数读取缓冲后的 `$req.body`。条件依次是：项目挂载了 body 阶段函数、路由是 PROXY 且开启 `edge_function_body`、content-type 在固定白名单内、声明长度未超上限。流式读取超限时保留已缓冲前缀、跳过函数，前缀和未读尾部继续拼接发往上游，所以缓冲对无上限的上传也是有界的。
+边缘函数不再拆分为 head/body 两阶段，也不要求在路由上配置开关。`$req.body` 作为异步常量注入到边缘函数运行时：只有脚本实际执行到 `$req.body` 分支时，才会从请求流中按需预读至多 `ACCESS_SERVER_EDGE_FUNCTION_BODY_PREFIX_BYTES`（默认 10 KiB，设为 0 禁用预读）的字节并缓存到请求级 `PrefetchedRequestBody` 中，同一请求内多次读取或多函数共享同一份缓存。不做固定 Content-Type 白名单（脚本可自行结合 `$header.content_type` 判断）；超出前缀上限的请求体只返回前 N 字节（`JSON.parse($req.body)` 遇截断会抛出可捕获的 `SyntaxError`），后续 PROXY / SCRIPT / RESPONSE 消费者均优先 `take` 已缓存前缀并无缝衔接未读尾部。
 
 ## 10. 激活证据
 

@@ -29,9 +29,12 @@
 #include "config/AccessConfig.h"
 #include "config/AccessConfigLimits.h"
 #include "execution/AccessRequestHandler.h"
+#include "execution/PrefetchedRequestBody.h"
 #include "observability/AccessRequestTelemetry.h"
+#include "routing/AccessScriptCompiler.h"
 #include "routing/EdgeFunctionLibrary.h"
 #include "routing/EdgeFunctionsSnapshot.h"
+#include "runtime/AccessScriptRuntime.h"
 #include "runtime/RouteConfigStore.h"
 
 namespace {
@@ -129,10 +132,11 @@ fiber::async::DetachedTask run_request_on_loop(fiber::event::EventLoop *loop, co
                                                std::string request, std::string *output, std::promise<void> *done,
                                                fiber::net::SocketAddress remote_addr = {},
                                                AccessRequestHandlerOptions handler_options = {},
-                                               fiber::access_server::AccessProxyAdapter proxy_adapter = {}) {
+                                               fiber::access_server::AccessProxyAdapter proxy_adapter = {},
+                                               fiber::access_server::AccessRequestScriptAdapter script_adapter = {}) {
     auto transport = std::make_unique<RecordingTransport>(*loop, std::move(request), *output, std::move(remote_addr));
-    fiber::access_server::AccessRequestHandler access_handler(store->snapshot_provider(), {}, handler_options,
-                                                              proxy_adapter);
+    fiber::access_server::AccessRequestHandler access_handler(store->snapshot_provider(), script_adapter,
+                                                              handler_options, proxy_adapter);
     ClientMetadataResolver client_metadata_resolver(ClientMetadataResolverOptions{
             .mode = ClientMetadataMode::LegacyHeaders,
     });
@@ -149,7 +153,8 @@ fiber::async::DetachedTask run_request_on_loop(fiber::event::EventLoop *loop, co
 
 std::string run_request(const RouteConfigStore &store, std::string request, fiber::net::SocketAddress remote_addr = {},
                         AccessRequestHandlerOptions handler_options = {},
-                        fiber::access_server::AccessProxyAdapter proxy_adapter = {}) {
+                        fiber::access_server::AccessProxyAdapter proxy_adapter = {},
+                        fiber::access_server::AccessRequestScriptAdapter script_adapter = {}) {
     fiber::event::EventLoopGroup group(1);
     group.start();
 
@@ -158,7 +163,7 @@ std::string run_request(const RouteConfigStore &store, std::string request, fibe
     auto completed = done.get_future();
     fiber::async::spawn(group.at(0), [&]() {
         return run_request_on_loop(&group.at(0), &store, std::move(request), &output, &done, std::move(remote_addr),
-                                   handler_options, proxy_adapter);
+                                   handler_options, proxy_adapter, script_adapter);
     });
 
     EXPECT_EQ(completed.wait_for(2s), std::future_status::ready);
@@ -597,9 +602,9 @@ return true;)",
     EXPECT_NE(response_body(allowed_response).find("route-body"), std::string::npos) << allowed_response;
 }
 
-// ---- body-phase end-to-end (design §7) ----
+// ---- lazy async $req.body end-to-end ----
 
-void publish_proxy_route(RouteConfigStore &store, bool edge_function_body) {
+void publish_proxy_route(RouteConfigStore &store) {
     ProjectConfig config;
     config.version = 1;
     config.hosts = std::vector<HostConfigEntry>{HostConfigEntry{
@@ -609,31 +614,30 @@ void publish_proxy_route(RouteConfigStore &store, bool edge_function_body) {
     RouteConfig route;
     route.path = "/anything";
     route.service = "orders/gray";
-    route.edge_function_body = edge_function_body;
     config.routes = std::vector<std::optional<RouteConfig>>{std::move(route)};
     auto published = store.apply("orders", config);
     EXPECT_TRUE(published) << (published ? "" : published.error().message);
 }
 
-void add_body_function(EdgeFunctionsState &state, EdgeFunctionLibrary &library, std::string name,
-                       std::string_view source, TestMount mount) {
-    auto compiled = library.compile(source, fiber::access_server::EdgeFunctionPhase::RequestBody);
-    ASSERT_TRUE(compiled.has_value()) << (compiled ? "" : compiled.error().message);
-    if (!compiled) {
-        return;
-    }
-    state.total_script_bytes += source.size();
-    state.programs.push_back(std::make_shared<EdgeFunctionProgram>(std::move(*compiled)));
-    EdgeFunctionIndexEntry entry;
-    entry.name = std::move(name);
-    entry.phase = fiber::access_server::EdgeFunctionPhase::RequestBody;
-    apply_mount(entry, std::move(mount));
-    state.index.functions.push_back(std::move(entry));
+void publish_script_route(RouteConfigStore &store, std::string script_source) {
+    ProjectConfig config;
+    config.version = 1;
+    config.hosts = std::vector<HostConfigEntry>{HostConfigEntry{
+            .pattern = "api.example.com",
+            .strategy = HostStrategyConfig{},
+    }};
+    RouteConfig route;
+    route.path = "/anything";
+    route.type = RouteType::Script;
+    route.script = std::move(script_source);
+    config.routes = std::vector<std::optional<RouteConfig>>{std::move(route)};
+    auto published = store.apply("orders", config);
+    EXPECT_TRUE(published) << (published ? "" : published.error().message);
 }
 
 // Mirrors ProxyRequestBodyReader's splice contract: drain the handler's
-// prefetched chain first, then keep reading the exchange until the body
-// completes. received_body must equal the full client body either way.
+// PrefetchedRequestBody first, then keep reading until the body completes.
+// received_body must equal the full client body either way.
 struct CapturedBodyProxy {
     std::string received_body;
 };
@@ -645,22 +649,10 @@ capture_spliced_body_proxy(void *context, fiber::http::HttpExchange &exchange,
                            fiber::access_server::AccessRequestTelemetry &telemetry) noexcept {
     auto &capture = *static_cast<CapturedBodyProxy *>(context);
     capture.received_body.clear();
-    if (input.prefetched_body != nullptr) {
-        while (input.prefetched_body->readable_bytes() != 0) {
-            fiber::mem::IoBufChain prefix;
-            if (!input.prefetched_body->take_prefix(
-                        std::min<std::size_t>(64U * 1024U, input.prefetched_body->readable_bytes()), prefix)) {
-                co_return std::unexpected(fiber::access_server::Err::from_error(fiber::common::IoErr::NoMem));
-            }
-            while (const fiber::mem::IoBuf *part = prefix.first_readable()) {
-                capture.received_body.append(reinterpret_cast<const char *>(part->readable_data()), part->readable());
-                prefix.consume_and_compact(part->readable());
-            }
-        }
-    }
     if (!exchange.request_body_spec().is_none()) {
         for (;;) {
-            auto body = co_await exchange.read_body(64U * 1024U);
+            auto body = input.prefetched_body != nullptr ? co_await input.prefetched_body->read_body(64U * 1024U)
+                                                         : co_await exchange.read_body(64U * 1024U);
             if (!body) {
                 co_return std::unexpected(fiber::access_server::Err::from_error(body.error()));
             }
@@ -685,7 +677,7 @@ capture_spliced_body_proxy(void *context, fiber::http::HttpExchange &exchange,
             .headers = &response_headers,
             .body = fiber::http::HttpBodySpec::ContentLength(echoed.size()),
             .connection_mode = fiber::http::ResponseConnectionMode::Auto,
-            .end_stream = false,
+            .end_stream = echoed.empty(),
     });
     if (!sent_header) {
         co_return std::unexpected(fiber::access_server::Err::from_error(sent_header.error()));
@@ -715,130 +707,98 @@ const char *kBodyGuardScript = R"(if (strings.match($req.body, "forbidden")) {
 }
 return true;)";
 
-constexpr std::size_t kBodyPhaseCap = fiber::access_server::kAccessConfigLimits.edge_functions.max_body_phase_bytes;
-
-std::string post_json(std::string_view body) {
+std::string post_body(std::string_view body, std::string_view content_type = "application/json") {
     std::string request = "POST /anything HTTP/1.1\r\n"
-                          "Host: api.example.com\r\n"
-                          "Content-Type: application/json\r\n";
+                          "Host: api.example.com\r\n";
+    if (!content_type.empty()) {
+        request += "Content-Type: ";
+        request.append(content_type);
+        request += "\r\n";
+    }
     request += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     request += "Connection: close\r\n\r\n";
     request.append(body);
     return request;
 }
 
-TEST(EdgeFunctionExecutor, BodyFunctionSeesBodyAndReplaysItToTheProxy) {
+TEST(EdgeFunctionExecutor, BodyConstantSeesBodyAndReplaysItToTheProxy) {
     RouteConfigStore store;
-    publish_proxy_route(store, true);
+    publish_proxy_route(store);
     EdgeFunctionLibrary library;
     EdgeFunctionsState state;
-    add_body_function(state, library, "body-guard", kBodyGuardScript, {mounted_everywhere(0)});
+    add_function(state, library, "body-guard", kBodyGuardScript, {mounted_everywhere(0)});
     store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
 
     CapturedBodyProxy capture;
-    // A clean body reaches the function (empty $req.body baseline works) and
-    // is replayed verbatim to the proxy.
-    const std::string clean = run_request(store, post_json("{\"ok\":true}"), {}, {}, body_proxy_adapter(capture));
+    // Clean body passes inspection and is replayed verbatim to the proxy.
+    const std::string clean = run_request(store, post_body("{\"ok\":true}"), {}, {}, body_proxy_adapter(capture));
     EXPECT_NE(clean.find(" 200 "), std::string::npos) << clean;
     EXPECT_EQ(response_body(clean), "{\"ok\":true}") << clean;
     EXPECT_EQ(capture.received_body, "{\"ok\":true}");
 
-    // The forbidden marker is visible through $req.body and short-circuits
-    // before the proxy runs.
+    // Forbidden content short-circuits before routing/proxying.
     const std::string blocked =
-            run_request(store, post_json("{\"v\":\"forbidden\"}"), {}, {}, body_proxy_adapter(capture));
+            run_request(store, post_body("{\"v\":\"forbidden\"}"), {}, {}, body_proxy_adapter(capture));
     EXPECT_NE(blocked.find(" 403 "), std::string::npos) << blocked;
     EXPECT_NE(response_body(blocked).find("body-blocked"), std::string::npos) << blocked;
 }
 
-TEST(EdgeFunctionExecutor, BodyFunctionSkippedWithoutRouteOptIn) {
+TEST(EdgeFunctionExecutor, BodyConstantReadsAnyContentTypeWithoutWhitelist) {
     RouteConfigStore store;
-    publish_proxy_route(store, false);
+    publish_proxy_route(store);
     EdgeFunctionLibrary library;
     EdgeFunctionsState state;
-    add_body_function(state, library, "body-guard", kBodyGuardScript, {mounted_everywhere(0)});
+    add_function(state, library, "body-guard", kBodyGuardScript, {mounted_everywhere(0)});
     store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
 
+    // Operators filter on $header.content_type in script if desired; the data
+    // plane does not impose a hardcoded Content-Type whitelist.
+    const std::string blocked = run_request(store, post_body("forbidden", "application/octet-stream"));
+    EXPECT_NE(blocked.find(" 403 "), std::string::npos) << blocked;
+
+    const std::string no_ct_blocked = run_request(store, post_body("forbidden", ""));
+    EXPECT_NE(no_ct_blocked.find(" 403 "), std::string::npos) << no_ct_blocked;
+}
+
+TEST(EdgeFunctionExecutor, BodyConstantTruncatesToPrefixCapAndReplaysWholeBody) {
+    RouteConfigStore store;
+    publish_proxy_route(store);
+    EdgeFunctionLibrary library;
+    EdgeFunctionsState state;
+    add_function(state, library, "body-guard", kBodyGuardScript, {mounted_everywhere(0)});
+    store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
+
+    AccessRequestHandlerOptions options;
+    options.edge_function_body_prefix_bytes = 16;
+
+    // Marker inside the first 16 bytes is caught even on a larger body.
+    std::string prefix_hit = "xxforbiddenxxxx";
+    prefix_hit.append(64, 'a');
+    const std::string blocked = run_request(store, post_body(prefix_hit), {}, options);
+    EXPECT_NE(blocked.find(" 403 "), std::string::npos) << blocked;
+
+    // Marker past the 16-byte prefix cap is not seen by $req.body, and the
+    // proxy still receives the entire body (prefetched prefix + unread tail).
+    std::string tail_only(32, 'x');
+    tail_only.append("forbidden");
     CapturedBodyProxy capture;
-    const std::string response = run_request(store, post_json("forbidden"), {}, {}, body_proxy_adapter(capture));
-    // The marker is present but the route never opted in, so the function
-    // does not run and the body still flows to the proxy untouched.
-    EXPECT_NE(response.find(" 200 "), std::string::npos) << response;
-    EXPECT_EQ(capture.received_body, "forbidden");
+    const std::string allowed = run_request(store, post_body(tail_only), {}, options, body_proxy_adapter(capture));
+    EXPECT_NE(allowed.find(" 200 "), std::string::npos) << allowed;
+    EXPECT_EQ(capture.received_body, tail_only);
 }
 
-TEST(EdgeFunctionExecutor, BodyFunctionSkippedForNonWhitelistedContentType) {
+TEST(EdgeFunctionExecutor, StreamingBodyBeyondPrefixCapReplaysWholeBodyToProxy) {
     RouteConfigStore store;
-    publish_proxy_route(store, true);
+    publish_proxy_route(store);
     EdgeFunctionLibrary library;
     EdgeFunctionsState state;
-    add_body_function(state, library, "body-guard", kBodyGuardScript, {mounted_everywhere(0)});
+    add_function(state, library, "body-guard", kBodyGuardScript, {mounted_everywhere(0)});
     store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
 
-    const std::string request = "POST /anything HTTP/1.1\r\n"
-                                "Host: api.example.com\r\n"
-                                "Content-Type: application/octet-stream\r\n"
-                                "Content-Length: 9\r\n"
-                                "Connection: close\r\n\r\n"
-                                "forbidden";
-    CapturedBodyProxy capture;
-    const std::string response = run_request(store, request, {}, {}, body_proxy_adapter(capture));
-    EXPECT_NE(response.find(" 200 "), std::string::npos) << response;
-    EXPECT_EQ(capture.received_body, "forbidden");
-}
+    AccessRequestHandlerOptions options;
+    options.edge_function_body_prefix_bytes = 16;
 
-TEST(EdgeFunctionExecutor, WhitelistStripsParametersAndIgnoresCase) {
-    RouteConfigStore store;
-    publish_proxy_route(store, true);
-    EdgeFunctionLibrary library;
-    EdgeFunctionsState state;
-    add_body_function(state, library, "body-guard", kBodyGuardScript, {mounted_everywhere(0)});
-    store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
-
-    const std::string request = "POST /anything HTTP/1.1\r\n"
-                                "Host: api.example.com\r\n"
-                                "Content-Type: APPLICATION/JSON; charset=utf-8\r\n"
-                                "Content-Length: 9\r\n"
-                                "Connection: close\r\n\r\n"
-                                "forbidden";
-    const std::string response = run_request(store, request);
-    // Parameters are stripped and the comparison is case-insensitive, so the
-    // function still sees the body and blocks.
-    EXPECT_NE(response.find(" 403 "), std::string::npos) << response;
-}
-
-TEST(EdgeFunctionExecutor, BodyFunctionSkippedWhenContentLengthExceedsCap) {
-    RouteConfigStore store;
-    publish_proxy_route(store, true);
-    EdgeFunctionLibrary library;
-    EdgeFunctionsState state;
-    add_body_function(state, library, "body-guard", kBodyGuardScript, {mounted_everywhere(0)});
-    store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
-
-    // One byte over max_body_phase_bytes (1 MiB): declared length skips the
-    // chain without touching the exchange, and the proxy still receives the
-    // entire body.
-    std::string body(kBodyPhaseCap + 1U, 'x');
-    body.append("forbidden");
-    CapturedBodyProxy capture;
-    const std::string response = run_request(store, post_json(body), {}, {}, body_proxy_adapter(capture));
-    EXPECT_NE(response.find(" 200 "), std::string::npos) << response;
-    EXPECT_EQ(capture.received_body, body);
-}
-
-TEST(EdgeFunctionExecutor, StreamingOverflowSkipsFunctionsAndSplicesWholeBody) {
-    RouteConfigStore store;
-    publish_proxy_route(store, true);
-    EdgeFunctionLibrary library;
-    EdgeFunctionsState state;
-    add_body_function(state, library, "body-guard", kBodyGuardScript, {mounted_everywhere(0)});
-    store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
-
-    // Chunked body over the cap: the prefetch keeps a bounded prefix, the
-    // functions are skipped, and the prefix plus the live tail still reach
-    // the proxy whole — never a full buffer, never a dropped byte.
-    const std::size_t cap = kBodyPhaseCap;
-    std::string first_chunk(cap + 1U, 'y');
+    std::string first_chunk(64, 'y');
     std::string request = "POST /anything HTTP/1.1\r\n"
                           "Host: api.example.com\r\n"
                           "Content-Type: application/json\r\n"
@@ -849,40 +809,156 @@ TEST(EdgeFunctionExecutor, StreamingOverflowSkipsFunctionsAndSplicesWholeBody) {
     request += "\r\n5\r\ntail!\r\n0\r\n\r\n";
 
     CapturedBodyProxy capture;
-    const std::string response = run_request(store, request, {}, {}, body_proxy_adapter(capture));
+    const std::string response = run_request(store, request, {}, options, body_proxy_adapter(capture));
     EXPECT_NE(response.find(" 200 "), std::string::npos) << response;
     EXPECT_EQ(capture.received_body, first_chunk + "tail!");
 }
 
-TEST(EdgeFunctionExecutor, BodyFunctionRunsForEmptyBodyWithWhitelistedType) {
+TEST(EdgeFunctionExecutor, BodyConstantJsonParseTruncationIsCatchableAndReplaysWholeBody) {
     RouteConfigStore store;
-    publish_proxy_route(store, true);
+    publish_proxy_route(store);
     EdgeFunctionLibrary library;
     EdgeFunctionsState state;
-    add_body_function(state, library, "empty-guard", R"(if ($req.body == "") {
+    add_function(state, library, "json-check", R"(try {
+    let data = JSON.parse($req.body);
+    if (data.bad == true) {
+        resp.send(400, "bad-json-field");
+    }
+} catch (e) {
+    // Truncated or non-JSON prefix: let downstream handle it.
+}
+return true;)",
+                 {mounted_everywhere(0)});
+    store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
+
+    AccessRequestHandlerOptions options;
+    options.edge_function_body_prefix_bytes = 16;
+    options.edge_function_fail_close = true;
+
+    // Small JSON fits inside the cap and is parsed cleanly.
+    const std::string blocked = run_request(store, post_body(R"({"bad":true})"), {}, options);
+    EXPECT_NE(blocked.find(" 400 "), std::string::npos) << blocked;
+
+    // Large JSON is truncated at 16 bytes -> JSON.parse throws catchable
+    // SyntaxError; catch handles it (even under fail-close!) and the complete
+    // JSON still arrives at the proxy.
+    const std::string large_json = R"({"payload":"0123456789abcdef0123456789abcdef","ok":true})";
+    CapturedBodyProxy capture;
+    const std::string allowed = run_request(store, post_body(large_json), {}, options, body_proxy_adapter(capture));
+    EXPECT_NE(allowed.find(" 200 "), std::string::npos) << allowed;
+    EXPECT_EQ(capture.received_body, large_json);
+}
+
+TEST(EdgeFunctionExecutor, BodyConstantZeroPrefixCapDisablesPrefetch) {
+    RouteConfigStore store;
+    publish_proxy_route(store);
+    EdgeFunctionLibrary library;
+    EdgeFunctionsState state;
+    add_function(state, library, "body-guard", kBodyGuardScript, {mounted_everywhere(0)});
+    store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
+
+    AccessRequestHandlerOptions options;
+    options.edge_function_body_prefix_bytes = 0;
+
+    CapturedBodyProxy capture;
+    const std::string response = run_request(store, post_body("forbidden"), {}, options, body_proxy_adapter(capture));
+    EXPECT_NE(response.find(" 200 "), std::string::npos) << response;
+    EXPECT_EQ(capture.received_body, "forbidden");
+}
+
+TEST(EdgeFunctionExecutor, BodyConstantMemoizesAcrossFunctionsAndReplaysToScriptRoute) {
+    fiber::access_server::AccessScriptCompiler script_compiler;
+    RouteConfigStore store(script_compiler.adapter());
+    publish_script_route(store, R"(let body = req.readJson();
+resp.sendJson(200, { echoed: body.payload, ok: body.ok });)");
+    EdgeFunctionLibrary library;
+    EdgeFunctionsState state;
+    add_function(state, library, "first", R"(if (strings.match($req.body, "forbidden")) { resp.send(403, "no"); })",
+                 {mounted_everywhere(1)});
+    add_function(state, library, "second", R"(if (strings.match($req.body, "blocked")) { resp.send(403, "no"); })",
+                 {mounted_everywhere(2)});
+    store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
+
+    AccessRequestHandlerOptions options;
+    options.edge_function_body_prefix_bytes = 16;
+
+    fiber::access_server::AccessScriptRuntime script_runtime;
+    const std::string large_json = R"({"payload":"0123456789abcdef0123456789abcdef","ok":true})";
+    const std::string response =
+            run_request(store, post_body(large_json), {}, options, {}, script_runtime.request_adapter());
+    EXPECT_NE(response.find(" 200 "), std::string::npos) << response;
+    EXPECT_NE(response_body(response).find("0123456789abcdef0123456789abcdef"), std::string::npos) << response;
+}
+
+TEST(EdgeFunctionExecutor, BodyConstantReplaysPrefixToResponseRouteDiscardLimit) {
+    RouteConfigStore store;
+    ProjectConfig config;
+    config.version = 1;
+    config.hosts = std::vector<HostConfigEntry>{HostConfigEntry{
+            .pattern = "api.example.com",
+            .strategy = HostStrategyConfig{},
+    }};
+    RouteConfig route;
+    route.path = "/anything";
+    route.type = RouteType::Response;
+    route.status = 200;
+    route.max_client_body_size = 20;
+    route.body = RouteBodyConfig{.type = BodyType::Text, .content = "ok"};
+    config.routes = std::vector<std::optional<RouteConfig>>{std::move(route)};
+    ASSERT_TRUE(store.apply("orders", config));
+
+    EdgeFunctionLibrary library;
+    EdgeFunctionsState state;
+    add_function(state, library, "peek", R"(return length($req.body) >= 0;)", {mounted_everywhere(0)});
+    store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
+
+    AccessRequestHandlerOptions options;
+    options.edge_function_body_prefix_bytes = 16;
+
+    // Chunked body of 24 bytes (16 prefetched + 8 unread): ResponseExecutor's
+    // discard_request_body must count both and reject with 413.
+    const std::string too_large = "POST /anything HTTP/1.1\r\n"
+                                  "Host: api.example.com\r\n"
+                                  "Transfer-Encoding: chunked\r\n"
+                                  "Connection: close\r\n\r\n"
+                                  "10\r\n0123456789abcdef\r\n"
+                                  "8\r\n12345678\r\n"
+                                  "0\r\n\r\n";
+    const std::string rejected = run_request(store, too_large, {}, options);
+    EXPECT_NE(rejected.find(" 413 "), std::string::npos) << rejected;
+
+    // Chunked body of 16 bytes (fully prefetched, within 20-byte limit): 200.
+    const std::string within_limit = "POST /anything HTTP/1.1\r\n"
+                                     "Host: api.example.com\r\n"
+                                     "Transfer-Encoding: chunked\r\n"
+                                     "Connection: close\r\n\r\n"
+                                     "10\r\n0123456789abcdef\r\n"
+                                     "0\r\n\r\n";
+    const std::string accepted = run_request(store, within_limit, {}, options);
+    EXPECT_NE(accepted.find(" 200 "), std::string::npos) << accepted;
+    EXPECT_EQ(response_body(accepted), "ok");
+}
+
+TEST(EdgeFunctionExecutor, BodyConstantIsEmptyForEmptyPostAndGet) {
+    RouteConfigStore store;
+    publish_proxy_route(store);
+    EdgeFunctionLibrary library;
+    EdgeFunctionsState state;
+    add_function(state, library, "empty-guard", R"(if ($req.body == "") {
     resp.send(200, "empty-body-seen");
 }
 return true;)",
-                      {mounted_everywhere(0)});
+                 {mounted_everywhere(0)});
     store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
 
-    const std::string response = run_request(store, post_json(""));
-    EXPECT_NE(response.find(" 200 "), std::string::npos) << response;
-    EXPECT_NE(response_body(response).find("empty-body-seen"), std::string::npos) << response;
-}
+    const std::string empty_post = run_request(store, post_body(""));
+    EXPECT_NE(empty_post.find(" 200 "), std::string::npos) << empty_post;
+    EXPECT_NE(response_body(empty_post).find("empty-body-seen"), std::string::npos) << empty_post;
 
-TEST(EdgeFunctionExecutor, HeadFunctionsStillRunBeforeBodyPhase) {
-    RouteConfigStore store;
-    publish_proxy_route(store, true);
-    EdgeFunctionLibrary library;
-    EdgeFunctionsState state;
-    add_function(state, library, "head-first", R"(resp.send(200, "head-wins");)", {mounted_everywhere(0)});
-    add_body_function(state, library, "body-second", R"(resp.send(200, "body-wins");)", {mounted_everywhere(0)});
-    store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
-
-    const std::string response = run_request(store, post_json("x"));
-    EXPECT_NE(response_body(response).find("head-wins"), std::string::npos) << response;
-    EXPECT_EQ(response_body(response).find("body-wins"), std::string::npos) << response;
+    const std::string get_req =
+            run_request(store, "GET /anything HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n");
+    EXPECT_NE(get_req.find(" 200 "), std::string::npos) << get_req;
+    EXPECT_NE(response_body(get_req).find("empty-body-seen"), std::string::npos) << get_req;
 }
 
 // ---- per-execution CAT transactions (Access.EdgeFunction) ----
@@ -1052,16 +1128,17 @@ TEST(EdgeFunctionExecutor, RecordsCatTransactionPerExecutionWithCostTags) {
         return;
     }
 
-    // Head chain: a failing function (fails open into the next) plus a quiet
-    // observer; body chain: a responder. Three executions must produce three
-    // Access.EdgeFunction transactions in the request's message tree.
+    // Three mounted functions in priority order: a failing function (fails
+    // open into the next), a quiet observer, and a responder that reads
+    // $req.body. All three must produce Access.EdgeFunction transactions.
     RouteConfigStore store;
-    publish_proxy_route(store, true);
+    publish_proxy_route(store);
     EdgeFunctionLibrary library;
     EdgeFunctionsState state;
     add_function(state, library, "broken", R"(ctx.report(1, "x"); true)", {mounted_everywhere(1)});
     add_function(state, library, "observer", R"(return true;)", {mounted_everywhere(2)});
-    add_body_function(state, library, "body-guard", R"(resp.send(200, "cat-body-done");)", {mounted_everywhere(0)});
+    add_function(state, library, "body-guard", R"(if ($req.body == "x") { resp.send(200, "cat-body-done"); })",
+                 {mounted_everywhere(3)});
     store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
 
     CapturedBodyProxy capture;
@@ -1069,7 +1146,7 @@ TEST(EdgeFunctionExecutor, RecordsCatTransactionPerExecutionWithCostTags) {
     std::promise<void> done;
     auto completed = done.get_future();
     fiber::async::spawn(group.at(0), [&] {
-        return run_request_with_cat(&group.at(0), port, &store, post_json("x"), &output, &done,
+        return run_request_with_cat(&group.at(0), port, &store, post_body("x"), &output, &done,
                                     body_proxy_adapter(capture));
     });
 
@@ -1091,12 +1168,11 @@ TEST(EdgeFunctionExecutor, RecordsCatTransactionPerExecutionWithCostTags) {
     const std::string payload(frame->begin() + 4, frame->end());
 
     EXPECT_EQ(count_of(payload, "Access.EdgeFunction"), 3U);
-    EXPECT_EQ(count_of(payload, "phase=head"), 2U);
-    EXPECT_EQ(count_of(payload, "phase=body"), 1U);
+    EXPECT_EQ(count_of(payload, "phase="), 0U);
     EXPECT_EQ(count_of(payload, "alloc_bytes="), 3U);
     // result names the script result kind (ScriptResultKind, verbatim): the
-    // failing head function ends in exception, the observer returns a value,
-    // the body responder falls off the end (void).
+    // failing function ends in exception, the observer returns a value, the
+    // responder falls off the end (void).
     EXPECT_EQ(count_of(payload, "result=exception"), 1U);
     EXPECT_EQ(count_of(payload, "result=value"), 1U);
     EXPECT_EQ(count_of(payload, "result=void"), 1U);
@@ -1105,6 +1181,696 @@ TEST(EdgeFunctionExecutor, RecordsCatTransactionPerExecutionWithCostTags) {
     EXPECT_NE(payload.find("broken"), std::string::npos);
     EXPECT_NE(payload.find("observer"), std::string::npos);
     EXPECT_NE(payload.find("body-guard"), std::string::npos);
+}
+
+// ---- Expect: 100-continue interactive transport and tests ----
+
+struct ExpectContinueRunResult {
+    std::string output;
+    std::size_t continue_count = 0;
+    bool read_before_continue = false;
+};
+
+// Models an RFC 9110 Expect: 100-continue client: delivers only `head` until
+// the server writes "HTTP/1.1 100 Continue\r\n\r\n", after which `body` is
+// released. If `body_requires_continue` is true and the server attempts to
+// read past `head` before sending 100 Continue (e.g., prefetch without
+// continue or Http1Connection draining an unsent body), records
+// `read_before_continue` and fails immediately with TimedOut instead of
+// hanging.
+class ContinueGatedTransport final : public fiber::test::HttpTransportStub {
+public:
+    ContinueGatedTransport(fiber::event::EventLoop &loop, std::string head, std::string body,
+                           bool body_requires_continue, ExpectContinueRunResult &result) :
+        loop_(loop), head_(std::move(head)), body_(std::move(body)), body_requires_continue_(body_requires_continue),
+        result_(result) {}
+
+    fiber::async::Task<fiber::common::IoResult<void>> shutdown(std::chrono::milliseconds) override {
+        co_return fiber::common::IoResult<void>{};
+    }
+
+    fiber::async::Task<fiber::common::IoResult<void>> wait_readable(std::chrono::milliseconds) override {
+        co_return fiber::common::IoResult<void>{};
+    }
+
+    fiber::async::Task<fiber::common::IoResult<std::size_t>> readv(std::size_t size, fiber::mem::IoBufChain &out,
+                                                                   std::chrono::milliseconds) override {
+        if (head_offset_ < head_.size()) {
+            co_return copy_slice(head_, head_offset_, size, out);
+        }
+        if (body_requires_continue_ && result_.continue_count == 0) {
+            result_.read_before_continue = true;
+            co_return std::unexpected(fiber::common::IoErr::TimedOut);
+        }
+        if (body_offset_ < body_.size()) {
+            co_return copy_slice(body_, body_offset_, size, out);
+        }
+        co_return static_cast<std::size_t>(0);
+    }
+
+    fiber::async::Task<fiber::common::IoResult<std::size_t>> writev(fiber::mem::IoBufChain &buffers,
+                                                                    std::chrono::milliseconds) override {
+        std::array<iovec, 16> iov{};
+        const int count = buffers.fill_write_iov(iov.data(), static_cast<int>(iov.size()));
+        std::size_t size = 0;
+        for (int i = 0; i < count; ++i) {
+            const auto &entry = iov[static_cast<std::size_t>(i)];
+            result_.output.append(static_cast<const char *>(entry.iov_base), entry.iov_len);
+            size += entry.iov_len;
+        }
+        buffers.consume_and_compact(size);
+        result_.continue_count = count_of(result_.output, "HTTP/1.1 100 Continue\r\n\r\n");
+        co_return size;
+    }
+
+    void close() override { closed_ = true; }
+    [[nodiscard]] bool valid() const noexcept override { return !closed_; }
+    [[nodiscard]] int fd() const noexcept override { return -1; }
+    [[nodiscard]] std::string_view negotiated_alpn() const noexcept override { return {}; }
+    [[nodiscard]] const fiber::net::SocketAddress &remote_addr() const noexcept override { return remote_addr_; }
+    [[nodiscard]] fiber::event::EventLoop &loop() const noexcept override { return loop_; }
+
+private:
+    static fiber::common::IoResult<std::size_t> copy_slice(const std::string &src, std::size_t &offset,
+                                                           std::size_t max_size, fiber::mem::IoBufChain &out) {
+        const std::size_t count = std::min(max_size, src.size() - offset);
+        if (count == 0) {
+            return static_cast<std::size_t>(0);
+        }
+        auto buffer = fiber::mem::IoBuf::allocate(count);
+        if (!buffer) {
+            return std::unexpected(fiber::common::IoErr::NoMem);
+        }
+        std::memcpy(buffer.writable_data(), src.data() + offset, count);
+        buffer.commit(count);
+        if (!out.append(std::move(buffer))) {
+            return std::unexpected(fiber::common::IoErr::NoMem);
+        }
+        offset += count;
+        return count;
+    }
+
+    fiber::event::EventLoop &loop_;
+    std::string head_;
+    std::string body_;
+    bool body_requires_continue_ = true;
+    ExpectContinueRunResult &result_;
+    fiber::net::SocketAddress remote_addr_{};
+    std::size_t head_offset_ = 0;
+    std::size_t body_offset_ = 0;
+    bool closed_ = false;
+};
+
+fiber::async::DetachedTask
+run_expect_continue_on_loop(fiber::event::EventLoop *loop, const RouteConfigStore *store, std::string head,
+                            std::string body, bool body_requires_continue, ExpectContinueRunResult *result,
+                            std::promise<void> *done, AccessRequestHandlerOptions handler_options,
+                            fiber::access_server::AccessProxyAdapter proxy_adapter,
+                            fiber::access_server::AccessRequestScriptAdapter script_adapter) {
+    auto transport = std::make_unique<ContinueGatedTransport>(*loop, std::move(head), std::move(body),
+                                                              body_requires_continue, *result);
+    fiber::access_server::AccessRequestHandler access_handler(store->snapshot_provider(), script_adapter,
+                                                              handler_options, proxy_adapter);
+    ClientMetadataResolver client_metadata_resolver(ClientMetadataResolverOptions{
+            .mode = ClientMetadataMode::LegacyHeaders,
+    });
+    fiber::http::HttpHandler handler = [&access_handler, &client_metadata_resolver](
+                                               fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+        fiber::access_server::AccessRequestTelemetry telemetry(exchange, nullptr, nullptr, &client_metadata_resolver);
+        co_await access_handler.handle(exchange, telemetry);
+    };
+    // Enable drain_unread_body to match production AccessServer.cpp and verify
+    // early rejections close the connection instead of trying to drain unsent
+    // Expect: 100-continue bodies.
+    fiber::http::Http1ServerOptions http1_options;
+    http1_options.drain_unread_body = true;
+    fiber::http::Http1Connection connection(std::move(transport), handler, http1_options);
+    co_await connection.run();
+    done->set_value();
+    co_return;
+}
+
+ExpectContinueRunResult
+run_expect_continue_request(const RouteConfigStore &store, std::string head, std::string body,
+                            bool body_requires_continue = true, AccessRequestHandlerOptions handler_options = {},
+                            fiber::access_server::AccessProxyAdapter proxy_adapter = {},
+                            fiber::access_server::AccessRequestScriptAdapter script_adapter = {}) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    ExpectContinueRunResult result;
+    std::promise<void> done;
+    auto completed = done.get_future();
+    fiber::async::spawn(group.at(0), [&]() {
+        return run_expect_continue_on_loop(&group.at(0), &store, std::move(head), std::move(body),
+                                           body_requires_continue, &result, &done, handler_options, proxy_adapter,
+                                           script_adapter);
+    });
+
+    EXPECT_EQ(completed.wait_for(2s), std::future_status::ready);
+    group.stop();
+    group.join();
+    return result;
+}
+
+std::string expect_continue_head(std::size_t content_length, std::string_view path = "/anything",
+                                 std::string_view version = "HTTP/1.1", std::string_view expect = "100-continue") {
+    std::string head = "POST ";
+    head.append(path);
+    head.append(" ");
+    head.append(version);
+    head.append("\r\nHost: api.example.com\r\nContent-Type: application/json\r\n");
+    if (!expect.empty()) {
+        head.append("Expect: ");
+        head.append(expect);
+        head.append("\r\n");
+    }
+    head.append("Content-Length: " + std::to_string(content_length) + "\r\nConnection: keep-alive\r\n\r\n");
+    return head;
+}
+
+void publish_proxy_route_with_body_limit(RouteConfigStore &store, std::optional<std::size_t> max_client_body_size) {
+    ProjectConfig config;
+    config.version = 1;
+    config.hosts = std::vector<HostConfigEntry>{HostConfigEntry{
+            .pattern = "api.example.com",
+            .strategy = HostStrategyConfig{},
+    }};
+    RouteConfig route;
+    route.path = "/anything";
+    route.service = "orders/gray";
+    route.max_client_body_size = max_client_body_size;
+    config.routes = std::vector<std::optional<RouteConfig>>{std::move(route)};
+    auto published = store.apply("orders", config);
+    EXPECT_TRUE(published) << (published ? "" : published.error().message);
+}
+
+TEST(EdgeFunctionExecutor, Expect100ContinueEdgeFunctionWithinDefaultMaxBodySendsContinueOnceAndReplays) {
+    RouteConfigStore store;
+    publish_proxy_route_with_body_limit(store, std::nullopt);
+    EdgeFunctionLibrary library;
+    EdgeFunctionsState state;
+    add_function(state, library, "body-guard", kBodyGuardScript, {mounted_everywhere(0)});
+    store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
+
+    AccessRequestHandlerOptions options;
+    options.default_max_request_body_size = 1024;
+    options.edge_function_body_prefix_bytes = 16;
+
+    // Allowed body: 100 Continue sent once during $req.body prefetch (never
+    // duplicated after route policy), prefix + tail replayed cleanly to proxy.
+    const std::string allowed_body = "ok-prefix-012345678901234567890123456789";
+    CapturedBodyProxy capture;
+    const ExpectContinueRunResult allowed = run_expect_continue_request(
+            store, expect_continue_head(allowed_body.size()), allowed_body, true, options, body_proxy_adapter(capture));
+    EXPECT_FALSE(allowed.read_before_continue);
+    EXPECT_EQ(allowed.continue_count, 1U) << allowed.output;
+    EXPECT_EQ(allowed.output.find("HTTP/1.1 100 Continue\r\n\r\n"), 0U) << allowed.output;
+    EXPECT_NE(allowed.output.find("HTTP/1.1 200 OK"), std::string::npos) << allowed.output;
+    EXPECT_EQ(capture.received_body, allowed_body);
+
+    // Blocked body larger than prefix cap: 100 Continue sent once, edge
+    // function blocks with 403, and the remaining body drains cleanly.
+    std::string blocked_body = "xxforbiddenxxxx";
+    blocked_body.append(48, 'b');
+    CapturedBodyProxy blocked_capture;
+    const ExpectContinueRunResult blocked =
+            run_expect_continue_request(store, expect_continue_head(blocked_body.size()), blocked_body, true, options,
+                                        body_proxy_adapter(blocked_capture));
+    EXPECT_FALSE(blocked.read_before_continue);
+    EXPECT_EQ(blocked.continue_count, 1U) << blocked.output;
+    EXPECT_NE(blocked.output.find("HTTP/1.1 403 "), std::string::npos) << blocked.output;
+    EXPECT_TRUE(blocked_capture.received_body.empty());
+}
+
+TEST(EdgeFunctionExecutor, Expect100ContinueExceedsDefaultMaxBodySkipsContinueInEdgeAndRejects413WithClose) {
+    RouteConfigStore store;
+    publish_proxy_route_with_body_limit(store, std::nullopt);
+    EdgeFunctionLibrary library;
+    EdgeFunctionsState state;
+    add_function(state, library, "assert-empty-body", R"(if ($req.body != "") {
+    resp.send(403, "unexpected-body");
+}
+return true;)",
+                 {mounted_everywhere(0)});
+    store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
+
+    AccessRequestHandlerOptions options;
+    options.default_max_request_body_size = 32;
+    options.edge_function_body_prefix_bytes = 16;
+
+    const std::string body(64, 'a');
+    CapturedBodyProxy capture;
+    const ExpectContinueRunResult res = run_expect_continue_request(store, expect_continue_head(body.size()), body,
+                                                                    true, options, body_proxy_adapter(capture));
+    EXPECT_FALSE(res.read_before_continue);
+    EXPECT_EQ(res.continue_count, 0U) << res.output;
+    EXPECT_NE(res.output.find("HTTP/1.1 413 "), std::string::npos) << res.output;
+    EXPECT_NE(res.output.find("Connection: close\r\n"), std::string::npos) << res.output;
+    EXPECT_TRUE(capture.received_body.empty());
+}
+
+TEST(EdgeFunctionExecutor, Expect100ContinueExceedsDefaultMaxBodyAdmittedByRouteOverrideSendsContinueAfterRouting) {
+    RouteConfigStore store;
+    publish_proxy_route_with_body_limit(store, 128);
+    EdgeFunctionLibrary library;
+    EdgeFunctionsState state;
+    add_function(state, library, "assert-empty-body", R"(if ($req.body != "") {
+    resp.send(403, "unexpected-body");
+}
+return true;)",
+                 {mounted_everywhere(0)});
+    store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
+
+    AccessRequestHandlerOptions options;
+    options.default_max_request_body_size = 32;
+    options.edge_function_body_prefix_bytes = 16;
+
+    // 64 > default(32) so $req.body skips 100 Continue and returns "", then
+    // route override(128) admits the request and sends 100 Continue before proxy.
+    const std::string body(64, 'z');
+    CapturedBodyProxy capture;
+    const ExpectContinueRunResult res = run_expect_continue_request(store, expect_continue_head(body.size()), body,
+                                                                    true, options, body_proxy_adapter(capture));
+    EXPECT_FALSE(res.read_before_continue);
+    EXPECT_EQ(res.continue_count, 1U) << res.output;
+    EXPECT_EQ(res.output.find("HTTP/1.1 100 Continue\r\n\r\n"), 0U) << res.output;
+    EXPECT_NE(res.output.find("HTTP/1.1 200 OK"), std::string::npos) << res.output;
+    EXPECT_EQ(capture.received_body, body);
+}
+
+TEST(EdgeFunctionExecutor, Expect100ContinueWithoutEdgeBodyAccessSendsContinueAfterRoutePolicy) {
+    AccessRequestHandlerOptions options;
+    options.default_max_request_body_size = 1024;
+
+    // PROXY route without edge functions.
+    {
+        RouteConfigStore store;
+        publish_proxy_route_with_body_limit(store, std::nullopt);
+        const std::string body = "0123456789abcdef";
+        CapturedBodyProxy capture;
+        const ExpectContinueRunResult res = run_expect_continue_request(store, expect_continue_head(body.size()), body,
+                                                                        true, options, body_proxy_adapter(capture));
+        EXPECT_FALSE(res.read_before_continue);
+        EXPECT_EQ(res.continue_count, 1U) << res.output;
+        EXPECT_NE(res.output.find("HTTP/1.1 200 OK"), std::string::npos) << res.output;
+        EXPECT_EQ(capture.received_body, body);
+    }
+
+    // RESPONSE route without edge functions.
+    {
+        RouteConfigStore store;
+        publish_response_route(store);
+        const std::string body = "discarded-body";
+        const ExpectContinueRunResult res =
+                run_expect_continue_request(store, expect_continue_head(body.size()), body, true, options);
+        EXPECT_FALSE(res.read_before_continue);
+        EXPECT_EQ(res.continue_count, 1U) << res.output;
+        EXPECT_NE(res.output.find("HTTP/1.1 200 OK"), std::string::npos) << res.output;
+        EXPECT_NE(res.output.find("route-body"), std::string::npos) << res.output;
+    }
+
+    // SCRIPT route without edge functions.
+    {
+        fiber::access_server::AccessScriptCompiler script_compiler;
+        RouteConfigStore store(script_compiler.adapter());
+        publish_script_route(store, R"(let data = req.readJson();
+resp.sendJson(200, { echoed: data.msg });)");
+        fiber::access_server::AccessScriptRuntime script_runtime;
+        const std::string body = R"({"msg":"hello-continue"})";
+        const ExpectContinueRunResult res = run_expect_continue_request(
+                store, expect_continue_head(body.size()), body, true, options, {}, script_runtime.request_adapter());
+        EXPECT_FALSE(res.read_before_continue);
+        EXPECT_EQ(res.continue_count, 1U) << res.output;
+        EXPECT_NE(res.output.find("HTTP/1.1 200 OK"), std::string::npos) << res.output;
+        EXPECT_NE(res.output.find("hello-continue"), std::string::npos) << res.output;
+    }
+}
+
+TEST(EdgeFunctionExecutor, Expect100ContinueEarlyResponsesCloseWithoutSendingContinueOrDraining) {
+    AccessRequestHandlerOptions options;
+    options.default_max_request_body_size = 1024;
+    const std::string body(64, 'x');
+
+    // 1. Edge function short-circuits via resp.send without reading $req.body.
+    {
+        RouteConfigStore store;
+        publish_proxy_route_with_body_limit(store, std::nullopt);
+        EdgeFunctionLibrary library;
+        EdgeFunctionsState state;
+        add_function(state, library, "early-block", R"(resp.send(403, "waf-blocked");)", {mounted_everywhere(0)});
+        store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
+
+        const ExpectContinueRunResult res =
+                run_expect_continue_request(store, expect_continue_head(body.size()), body, true, options);
+        EXPECT_FALSE(res.read_before_continue);
+        EXPECT_EQ(res.continue_count, 0U) << res.output;
+        EXPECT_NE(res.output.find("HTTP/1.1 403 "), std::string::npos) << res.output;
+        EXPECT_NE(res.output.find("Connection: close\r\n"), std::string::npos) << res.output;
+    }
+
+    // 2. Route not matched (404).
+    {
+        RouteConfigStore store;
+        publish_proxy_route_with_body_limit(store, std::nullopt);
+        const ExpectContinueRunResult res =
+                run_expect_continue_request(store, expect_continue_head(body.size(), "/missing"), body, true, options);
+        EXPECT_FALSE(res.read_before_continue);
+        EXPECT_EQ(res.continue_count, 0U) << res.output;
+        EXPECT_NE(res.output.find("HTTP/1.1 404 "), std::string::npos) << res.output;
+        EXPECT_NE(res.output.find("Connection: close\r\n"), std::string::npos) << res.output;
+    }
+
+    // 3. HTTPS redirect before edge functions and routing.
+    {
+        RouteConfigStore store;
+        ProjectConfig config;
+        config.version = 1;
+        config.hosts = std::vector<HostConfigEntry>{HostConfigEntry{
+                .pattern = "api.example.com",
+                .strategy = HostStrategyConfig{.https = fiber::access_server::HttpsStrategy::Redirect302},
+        }};
+        RouteConfig route;
+        route.path = "/anything";
+        route.type = RouteType::Response;
+        route.status = 200;
+        config.routes = std::vector<std::optional<RouteConfig>>{std::move(route)};
+        ASSERT_TRUE(store.apply("orders", config));
+
+        const ExpectContinueRunResult res =
+                run_expect_continue_request(store, expect_continue_head(body.size()), body, true, options);
+        EXPECT_FALSE(res.read_before_continue);
+        EXPECT_EQ(res.continue_count, 0U) << res.output;
+        EXPECT_NE(res.output.find("HTTP/1.1 302 "), std::string::npos) << res.output;
+        EXPECT_NE(res.output.find("Connection: close\r\n"), std::string::npos) << res.output;
+    }
+
+    // 4. SCRIPT route rejects Transfer-Encoding: chunked before 100 Continue.
+    {
+        fiber::access_server::AccessScriptCompiler script_compiler;
+        RouteConfigStore store(script_compiler.adapter());
+        publish_script_route(store, R"(resp.send(200, "ok");)");
+        fiber::access_server::AccessScriptRuntime script_runtime;
+
+        const std::string chunked_head = "POST /anything HTTP/1.1\r\n"
+                                         "Host: api.example.com\r\n"
+                                         "Expect: 100-continue\r\n"
+                                         "Transfer-Encoding: chunked\r\n"
+                                         "Connection: keep-alive\r\n\r\n";
+        const ExpectContinueRunResult res = run_expect_continue_request(
+                store, chunked_head, "4\r\nbody\r\n0\r\n\r\n", true, options, {}, script_runtime.request_adapter());
+        EXPECT_FALSE(res.read_before_continue);
+        EXPECT_EQ(res.continue_count, 0U) << res.output;
+        EXPECT_NE(res.output.find("HTTP/1.1 413 "), std::string::npos) << res.output;
+        EXPECT_NE(res.output.find("Connection: close\r\n"), std::string::npos) << res.output;
+    }
+}
+
+TEST(EdgeFunctionExecutor, Expect100ContinueIgnoredForHttp10AndEmptyBody) {
+    RouteConfigStore store;
+    publish_proxy_route_with_body_limit(store, std::nullopt);
+    EdgeFunctionLibrary library;
+    EdgeFunctionsState state;
+    add_function(state, library, "body-guard", kBodyGuardScript, {mounted_everywhere(0)});
+    store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
+
+    AccessRequestHandlerOptions options;
+    options.default_max_request_body_size = 1024;
+
+    // HTTP/1.0 must never receive 100 Continue (RFC 9110 §10.1.1).
+    {
+        const std::string body = "hello";
+        CapturedBodyProxy capture;
+        const ExpectContinueRunResult res =
+                run_expect_continue_request(store, expect_continue_head(body.size(), "/anything", "HTTP/1.0"), body,
+                                            false, options, body_proxy_adapter(capture));
+        EXPECT_EQ(res.continue_count, 0U) << res.output;
+        EXPECT_NE(res.output.find(" 200 "), std::string::npos) << res.output;
+        EXPECT_EQ(capture.received_body, body);
+    }
+
+    // Content-Length: 0 carries no body and needs no 100 Continue.
+    {
+        CapturedBodyProxy capture;
+        const ExpectContinueRunResult res = run_expect_continue_request(store, expect_continue_head(0), "", false,
+                                                                        options, body_proxy_adapter(capture));
+        EXPECT_EQ(res.continue_count, 0U) << res.output;
+        EXPECT_NE(res.output.find("HTTP/1.1 200 OK"), std::string::npos) << res.output;
+        EXPECT_TRUE(capture.received_body.empty());
+    }
+}
+
+// ---- PrefetchedRequestBody IoBuf zero-copy & multi-node coalescing tests ----
+
+class FragmentedBodyTransport final : public fiber::test::HttpTransportStub {
+public:
+    FragmentedBodyTransport(fiber::event::EventLoop &loop, std::string head, std::string body,
+                            std::size_t max_body_read_chunk, std::string &output) :
+        loop_(loop), head_(std::move(head)), body_(std::move(body)), max_body_read_chunk_(max_body_read_chunk),
+        output_(output) {}
+
+    fiber::async::Task<fiber::common::IoResult<void>> shutdown(std::chrono::milliseconds) override {
+        co_return fiber::common::IoResult<void>{};
+    }
+
+    fiber::async::Task<fiber::common::IoResult<void>> wait_readable(std::chrono::milliseconds) override {
+        co_return fiber::common::IoResult<void>{};
+    }
+
+    fiber::async::Task<fiber::common::IoResult<std::size_t>> readv(std::size_t size, fiber::mem::IoBufChain &out,
+                                                                   std::chrono::milliseconds) override {
+        if (head_offset_ < head_.size()) {
+            const std::size_t count = std::min(size, head_.size() - head_offset_);
+            auto buf = fiber::mem::IoBuf::allocate(count);
+            if (!buf) {
+                co_return std::unexpected(fiber::common::IoErr::NoMem);
+            }
+            std::memcpy(buf.writable_data(), head_.data() + head_offset_, count);
+            buf.commit(count);
+            if (!out.append(std::move(buf))) {
+                co_return std::unexpected(fiber::common::IoErr::NoMem);
+            }
+            head_offset_ += count;
+            co_return count;
+        }
+        if (body_offset_ < body_.size()) {
+            const std::size_t count = std::min({size, max_body_read_chunk_, body_.size() - body_offset_});
+            auto buf = fiber::mem::IoBuf::allocate(count);
+            if (!buf) {
+                co_return std::unexpected(fiber::common::IoErr::NoMem);
+            }
+            std::memcpy(buf.writable_data(), body_.data() + body_offset_, count);
+            buf.commit(count);
+            if (!out.append(std::move(buf))) {
+                co_return std::unexpected(fiber::common::IoErr::NoMem);
+            }
+            body_offset_ += count;
+            co_return count;
+        }
+        co_return static_cast<std::size_t>(0);
+    }
+
+    fiber::async::Task<fiber::common::IoResult<std::size_t>> writev(fiber::mem::IoBufChain &buffers,
+                                                                    std::chrono::milliseconds) override {
+        std::array<iovec, 16> iov{};
+        const int count = buffers.fill_write_iov(iov.data(), static_cast<int>(iov.size()));
+        std::size_t size = 0;
+        for (int i = 0; i < count; ++i) {
+            const auto &entry = iov[static_cast<std::size_t>(i)];
+            output_.append(static_cast<const char *>(entry.iov_base), entry.iov_len);
+            size += entry.iov_len;
+        }
+        buffers.consume_and_compact(size);
+        co_return size;
+    }
+
+    void close() override { closed_ = true; }
+    [[nodiscard]] bool valid() const noexcept override { return !closed_; }
+    [[nodiscard]] int fd() const noexcept override { return -1; }
+    [[nodiscard]] std::string_view negotiated_alpn() const noexcept override { return {}; }
+    [[nodiscard]] const fiber::net::SocketAddress &remote_addr() const noexcept override { return remote_addr_; }
+    [[nodiscard]] fiber::event::EventLoop &loop() const noexcept override { return loop_; }
+
+private:
+    fiber::event::EventLoop &loop_;
+    std::string head_;
+    std::string body_;
+    std::size_t max_body_read_chunk_ = 0;
+    std::string &output_;
+    fiber::net::SocketAddress remote_addr_{};
+    std::size_t head_offset_ = 0;
+    std::size_t body_offset_ = 0;
+    bool closed_ = false;
+};
+
+struct PrefetchInspectOutcome {
+    std::string prefix;
+    std::string replayed;
+    bool same_storage = false;
+    bool zero_copy_same_ptr = false;
+    std::size_t replay_nodes_after_prefetch = 0;
+    bool prefix_valid_after_release = true;
+    std::uint32_t replay_use_count_after_release = 0;
+};
+
+PrefetchInspectOutcome run_prefetch_inspect(std::string body, std::size_t max_body_read_chunk,
+                                            std::size_t max_prefix_bytes) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    PrefetchInspectOutcome outcome;
+    std::string output;
+    std::promise<void> done;
+    auto completed = done.get_future();
+
+    const std::string head = "POST /anything HTTP/1.1\r\n"
+                             "Host: api.example.com\r\n"
+                             "Content-Length: " +
+                             std::to_string(body.size()) +
+                             "\r\n"
+                             "Connection: close\r\n\r\n";
+
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        auto transport =
+                std::make_unique<FragmentedBodyTransport>(group.at(0), head, body, max_body_read_chunk, output);
+        fiber::http::HttpHandler handler = [&](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            fiber::access_server::PrefetchedRequestBody prefetched(exchange);
+            auto prefix = co_await prefetched.prefetch_prefix(max_prefix_bytes, 5s);
+            if (prefix) {
+                outcome.prefix.assign(*prefix);
+                const fiber::mem::IoBuf *first = prefetched.replay_buffer().first_readable();
+                outcome.replay_nodes_after_prefetch = prefetched.replay_buffer().size();
+                if (first != nullptr && prefetched.prefix_buf().valid()) {
+                    outcome.same_storage = prefetched.prefix_buf().same_storage(*first);
+                    outcome.zero_copy_same_ptr = prefetched.prefix_buf().readable_data() == first->readable_data();
+                }
+                prefetched.release_prefix_view();
+                outcome.prefix_valid_after_release = prefetched.prefix_buf().valid();
+                if (const fiber::mem::IoBuf *after = prefetched.replay_buffer().first_readable(); after != nullptr) {
+                    outcome.replay_use_count_after_release = after->use_count();
+                }
+            }
+            for (;;) {
+                auto chunk = co_await prefetched.read_body(64U * 1024U, 5s);
+                if (!chunk) {
+                    break;
+                }
+                const bool complete = chunk->complete();
+                while (const fiber::mem::IoBuf *part = chunk->first_readable()) {
+                    outcome.replayed.append(reinterpret_cast<const char *>(part->readable_data()), part->readable());
+                    chunk->consume_and_compact(part->readable());
+                }
+                if (complete) {
+                    break;
+                }
+            }
+            (void) co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .body = fiber::http::HttpBodySpec::ContentLength(0),
+                    .connection_mode = fiber::http::ResponseConnectionMode::Close,
+                    .end_stream = true,
+            });
+        };
+        fiber::http::Http1Connection connection(std::move(transport), handler, {});
+        co_await connection.run();
+        done.set_value();
+        co_return;
+    });
+
+    EXPECT_EQ(completed.wait_for(2s), std::future_status::ready);
+    group.stop();
+    group.join();
+    return outcome;
+}
+
+TEST(EdgeFunctionExecutor, PrefetchedRequestBodySingleIoBufRetainsZeroCopyAndReleasesView) {
+    const std::string body = "0123456789abcdef-tail-bytes";
+    const PrefetchInspectOutcome out =
+            run_prefetch_inspect(body, /*max_body_read_chunk=*/4096, /*max_prefix_bytes=*/16);
+    EXPECT_EQ(out.prefix, "0123456789abcdef");
+    EXPECT_EQ(out.replayed, body);
+    EXPECT_EQ(out.replay_nodes_after_prefetch, 1U);
+    EXPECT_TRUE(out.same_storage);
+    EXPECT_TRUE(out.zero_copy_same_ptr);
+    EXPECT_FALSE(out.prefix_valid_after_release);
+}
+
+TEST(EdgeFunctionExecutor, PrefetchedRequestBodyMultiNodeFragmentsCoalesceIntoSingleIoBuf) {
+    const std::string body = "abcdefghijkl-remaining-body";
+    // 3 bytes per transport read forces 4 separate IoBuf nodes for the 12-byte prefix.
+    const PrefetchInspectOutcome out = run_prefetch_inspect(body, /*max_body_read_chunk=*/3, /*max_prefix_bytes=*/12);
+    EXPECT_EQ(out.prefix, "abcdefghijkl");
+    EXPECT_EQ(out.replayed, body);
+    // Coalescing replaces the fragmented prefix nodes with one contiguous IoBuf
+    // shared by prefix_buf_ and replay_buffer_; releasing prefix_buf_ drops
+    // the refcount back to 1.
+    EXPECT_EQ(out.replay_nodes_after_prefetch, 1U);
+    EXPECT_TRUE(out.same_storage);
+    EXPECT_TRUE(out.zero_copy_same_ptr);
+    EXPECT_FALSE(out.prefix_valid_after_release);
+    EXPECT_EQ(out.replay_use_count_after_release, 1U);
+}
+
+TEST(EdgeFunctionExecutor, EdgeFunctionExecutorReleasesPrefixIoBufBeforeEnteringProxy) {
+    RouteConfigStore store;
+    publish_proxy_route(store);
+    EdgeFunctionLibrary library;
+    EdgeFunctionsState state;
+    add_function(state, library, "first", R"(if (strings.match($req.body, "bad")) { resp.send(403, "no"); })",
+                 {mounted_everywhere(1)});
+    add_function(state, library, "second", R"(if ($req.body != "hello-world") { resp.send(400, "mismatch"); })",
+                 {mounted_everywhere(2)});
+    store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
+
+    struct PrefixReleaseCheckProxy {
+        bool prefix_valid_in_proxy = true;
+        std::string received_body;
+    } check;
+
+    auto proxy_fn = [](void *context, fiber::http::HttpExchange &exchange,
+                       const fiber::access_server::CompiledProxyRoute &,
+                       fiber::access_server::ProxyExecutionInput input,
+                       fiber::access_server::AccessRequestTelemetry &telemetry) noexcept
+            -> fiber::async::Task<fiber::access_server::Result<void>> {
+        auto &state_ref = *static_cast<PrefixReleaseCheckProxy *>(context);
+        state_ref.prefix_valid_in_proxy =
+                input.prefetched_body != nullptr && input.prefetched_body->prefix_buf().valid();
+        state_ref.received_body.clear();
+        for (;;) {
+            auto chunk = input.prefetched_body != nullptr ? co_await input.prefetched_body->read_body(64U * 1024U)
+                                                          : co_await exchange.read_body(64U * 1024U);
+            if (!chunk) {
+                co_return std::unexpected(fiber::access_server::Err::from_error(chunk.error()));
+            }
+            const bool complete = chunk->complete();
+            while (const fiber::mem::IoBuf *part = chunk->first_readable()) {
+                state_ref.received_body.append(reinterpret_cast<const char *>(part->readable_data()), part->readable());
+                chunk->consume_and_compact(part->readable());
+            }
+            if (complete) {
+                break;
+            }
+        }
+        auto sent = co_await telemetry.response_writer().send_header({
+                .kind = fiber::http::OutgoingHeaderKind::Final,
+                .status_code = 200,
+                .body = fiber::http::HttpBodySpec::ContentLength(0),
+                .connection_mode = fiber::http::ResponseConnectionMode::Close,
+                .end_stream = true,
+        });
+        if (!sent) {
+            co_return std::unexpected(fiber::access_server::Err::from_error(sent.error()));
+        }
+        co_return fiber::access_server::Result<void>{};
+    };
+
+    const std::string response =
+            run_request(store, post_body("hello-world"), {}, {},
+                        fiber::access_server::AccessProxyAdapter{.context = &check, .execute = proxy_fn});
+    EXPECT_NE(response.find(" 200 "), std::string::npos) << response;
+    EXPECT_FALSE(check.prefix_valid_in_proxy);
+    EXPECT_EQ(check.received_body, "hello-world");
 }
 
 } // namespace

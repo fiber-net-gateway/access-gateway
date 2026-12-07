@@ -49,7 +49,6 @@ const edgeFunctionKeys = [
   'maxCidrsPerDirective',
   'maxCidrBytes',
   'maxInputFieldBytes',
-  'maxBodyPhaseBytes',
 ] as const
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -76,7 +75,7 @@ function isAtMost(value: unknown, upperBound: unknown): boolean {
 }
 
 export function isAccessConfigLimits(value: unknown): value is AccessConfigLimits {
-  if (!isRecord(value) || value.schemaVersion !== 6) return false
+  if (!isRecord(value) || value.schemaVersion !== 7) return false
   if (
     !isRecord(value.projectList) ||
     !isRecord(value.projectRoute) ||
@@ -120,7 +119,7 @@ export function isAccessConfigLimits(value: unknown): value is AccessConfigLimit
 // bounded transport envelope. Publication still fails closed without a
 // validator revision and its probed limits.
 export const fallbackAccessConfigLimits: AccessConfigLimits = {
-  schemaVersion: 6,
+  schemaVersion: 7,
   projectList: {
     maxPayloadBytes: 262_144,
     maxProjects: 1_024,
@@ -174,7 +173,6 @@ export const fallbackAccessConfigLimits: AccessConfigLimits = {
     maxCidrsPerDirective: 1_024,
     maxCidrBytes: 64,
     maxInputFieldBytes: 8_192,
-    maxBodyPhaseBytes: 1_048_576,
   },
 }
 

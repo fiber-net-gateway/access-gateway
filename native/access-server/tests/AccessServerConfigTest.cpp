@@ -563,6 +563,28 @@ TEST(AccessServerConfigTest, FailCloseDefaultsToFalseAndRejectsGarbage) {
     EXPECT_EQ(config.error().key, "ACCESS_SERVER_EDGE_FUNCTION_FAIL_CLOSE");
 }
 
+TEST(AccessServerConfigTest, EdgeFunctionBodyPrefixBytesDefaultsAndOverrides) {
+    auto baseline = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n");
+    ASSERT_TRUE(baseline) << baseline.error().detail;
+    EXPECT_EQ(baseline->edge_function_body_prefix_bytes(), 10U << 10U);
+
+    auto custom = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                       "ACCESS_SERVER_EDGE_FUNCTION_BODY_PREFIX_BYTES=65536\n");
+    ASSERT_TRUE(custom) << custom.error().detail;
+    EXPECT_EQ(custom->edge_function_body_prefix_bytes(), 65536U);
+
+    auto disabled = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                         "ACCESS_SERVER_EDGE_FUNCTION_BODY_PREFIX_BYTES=0\n");
+    ASSERT_TRUE(disabled) << disabled.error().detail;
+    EXPECT_EQ(disabled->edge_function_body_prefix_bytes(), 0U);
+
+    auto invalid = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                        "ACCESS_SERVER_EDGE_FUNCTION_BODY_PREFIX_BYTES=-1\n");
+    ASSERT_FALSE(invalid);
+    EXPECT_EQ(invalid.error().code, AccessServerConfigErrorCode::InvalidValue);
+    EXPECT_EQ(invalid.error().key, "ACCESS_SERVER_EDGE_FUNCTION_BODY_PREFIX_BYTES");
+}
+
 TEST(AccessServerConfigTest, EdgeFunctionsDefaultToEnabledWithWireConstants) {
     auto baseline = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n");
     ASSERT_TRUE(baseline) << baseline.error().detail;

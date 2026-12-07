@@ -73,19 +73,23 @@ struct EdgeFunctionLimits {
     std::size_t max_cidr_bytes = 64;
     // Truncation applied to request fields exposed to edge functions.
     std::size_t max_input_field_bytes = 8U << 10U;
-    // Request-body phase budget (design §3.2): bodies at or above this size
-    // never enter the body-function path (streamed untouched); buffered
-    // prefixes beyond it are spliced through without executing functions.
-    std::size_t max_body_phase_bytes = 1U << 20U;
 };
+
+// Default prefix size read lazily on demand when an edge function evaluates
+// $req.body (configurable at runtime via
+// ACCESS_SERVER_EDGE_FUNCTION_BODY_PREFIX_BYTES).
+inline constexpr std::size_t kDefaultEdgeFunctionBodyPrefixBytes = 10U << 10U;
 
 struct AccessConfigLimits {
     // Version 3 added EdgeFunctionLimits; version 4 collapses the
     // edge-function identity to a single slug name (maxFunctionIdBytes
     // removed, maxFunctionNameBytes is now the slug cap); version 5 adds the
     // request-body phase budget (maxBodyPhaseBytes); version 6 flattens the
-    // single mount onto the function (maxMountsPerFunction removed).
-    std::size_t schema_version = 6;
+    // single mount onto the function (maxMountsPerFunction removed); version 7
+    // retires the separate request_body phase in favor of the lazy async
+    // $req.body constant (maxBodyPhaseBytes removed — the prefix cap is now an
+    // instance runtime setting).
+    std::size_t schema_version = 7;
     ProjectListLimits project_list;
     ProjectRouteLimits project_route;
     GrayRuleLimits gray_rules;

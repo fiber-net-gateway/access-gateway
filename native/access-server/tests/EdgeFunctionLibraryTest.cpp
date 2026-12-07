@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -10,6 +11,8 @@
 #include "config/AccessConfigLimits.h"
 #include "routing/EdgeFunctionLibrary.h"
 
+#include <fiber/async/Spawn.h>
+#include <fiber/event/EventLoopGroup.h>
 #include <fiber/http/HttpExchange.h>
 #include <fiber/http_script/ScriptExchangeCtx.h>
 #include <fiber/net/IpAddress.h>
@@ -33,7 +36,18 @@ public:
         events.push_back(std::move(entry));
     }
 
+    fiber::async::Task<fiber::common::IoResult<std::string_view>> read_request_body_prefix() noexcept override {
+        ++body_read_calls;
+        if (body_error != fiber::common::IoErr::None) {
+            co_return std::unexpected(body_error);
+        }
+        co_return std::string_view{body_prefix};
+    }
+
     std::vector<std::string> events;
+    std::string body_prefix;
+    fiber::common::IoErr body_error = fiber::common::IoErr::None;
+    std::size_t body_read_calls = 0;
 };
 
 struct ExecOutcome {
@@ -70,13 +84,11 @@ protected:
         exchange->uri().unparsed_uri = raw_uri;
     }
 
-    ExecOutcome
-    run(std::string_view source, const AccessConfigLimits &limits = {}, bool with_edge_context = true,
-        fiber::access_server::EdgeFunctionPhase phase = fiber::access_server::EdgeFunctionPhase::RequestHead,
-        std::string_view request_body = {}) {
+    ExecOutcome run(std::string_view source, const AccessConfigLimits &limits = {}, bool with_edge_context = true,
+                    std::string_view request_body = {}, fiber::common::IoErr body_error = fiber::common::IoErr::None) {
         ExecOutcome outcome;
         EdgeFunctionLibrary library(limits);
-        auto program = library.compile(source, phase);
+        auto program = library.compile(source);
         if (!program) {
             outcome.compile_error = program.error().message;
             return outcome;
@@ -91,12 +103,30 @@ protected:
         TestEdgeContext edge;
         edge.project = "loan-web";
         edge.host = "loan.example.com";
-        edge.request_body = request_body;
+        edge.body_prefix.assign(request_body);
+        edge.body_error = body_error;
         if (with_edge_context) {
             script_context.set_services(&edge);
         }
         fiber::script::JsValue root = fiber::script::JsValue::make_undefined();
-        fiber::script::ScriptResult result = retained->program.exec_sync(root, &script_context, heap);
+        fiber::script::ScriptResult result = [&]() {
+            if (retained->program.contains_async()) {
+                fiber::event::EventLoopGroup group(1);
+                group.start();
+                std::promise<fiber::script::ScriptResult> done;
+                auto future = done.get_future();
+                fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+                    auto async_result = co_await retained->program.exec_async(root, &script_context, heap);
+                    done.set_value(std::move(async_result));
+                    co_return;
+                });
+                fiber::script::ScriptResult async_out = future.get();
+                group.stop();
+                group.join();
+                return async_out;
+            }
+            return retained->program.exec_sync(root, &script_context, heap);
+        }();
 
         outcome.executed = true;
         outcome.is_value = result.is_value();
@@ -152,38 +182,65 @@ TEST(EdgeFunctionLibrary, BodyReadersAreCompileErrors) {
     EXPECT_FALSE(first_compile_error("req.discardBody()").empty());
 }
 
-TEST(EdgeFunctionLibrary, BodyConstantIsHeadPhaseCompileError) {
-    // $req.body resolves only when compiling the request_body phase; a head
-    // script referencing it must fail to compile (fail-closed, design §7).
-    EXPECT_FALSE(first_compile_error("return $req.body;").empty());
-    EXPECT_FALSE(first_compile_error("$req.body contains 'loan'").empty());
-}
-
-TEST(EdgeFunctionLibrary, BodyConstantCompilesInBodyPhase) {
+TEST(EdgeFunctionLibrary, BodyConstantCompilesAsAsyncConstant) {
     EdgeFunctionLibrary library;
-    EXPECT_TRUE(library.compile("return $req.body;", fiber::access_server::EdgeFunctionPhase::RequestBody).has_value());
-    EXPECT_TRUE(library.compile("$req.body contains 'loan'", fiber::access_server::EdgeFunctionPhase::RequestBody)
-                        .has_value());
-    // Other namespaces still compile in the body phase.
-    EXPECT_TRUE(library.compile("$header.foo == 'x' && $req.body contains 'loan'",
-                                fiber::access_server::EdgeFunctionPhase::RequestBody)
-                        .has_value());
+    auto body_only = library.compile("return $req.body;");
+    ASSERT_TRUE(body_only.has_value());
+    EXPECT_TRUE(body_only->program.contains_async());
+
+    EXPECT_TRUE(library.compile("$req.body contains 'loan'").has_value());
+    EXPECT_TRUE(library.compile("$header.foo == 'x' && $req.body contains 'loan'").has_value());
 }
 
 TEST_F(EdgeFunctionLibraryTest, BodyConstantExposesRequestBody) {
-    const ExecOutcome outcome =
-            run("return $req.body;", {}, true, fiber::access_server::EdgeFunctionPhase::RequestBody, "{\"loan\":true}");
-    ASSERT_TRUE(outcome.compiled);
+    const ExecOutcome outcome = run("return $req.body;", {}, true, "{\"loan\":true}");
+    ASSERT_TRUE(outcome.compiled) << outcome.compile_error;
     ASSERT_TRUE(outcome.is_value);
     EXPECT_EQ(outcome.text, "{\"loan\":true}");
 }
 
 TEST_F(EdgeFunctionLibraryTest, BodyConstantEmptyWhenNothingPrefetched) {
-    const ExecOutcome outcome =
-            run("return $req.body == '';", {}, true, fiber::access_server::EdgeFunctionPhase::RequestBody);
-    ASSERT_TRUE(outcome.compiled);
+    const ExecOutcome outcome = run("return $req.body == '';", {}, true);
+    ASSERT_TRUE(outcome.compiled) << outcome.compile_error;
     ASSERT_TRUE(outcome.is_boolean);
     EXPECT_TRUE(outcome.boolean);
+}
+
+TEST_F(EdgeFunctionLibraryTest, BodyConstantJsonParseErrorIsCatchable) {
+    const ExecOutcome parsed = run(R"(try {
+        let data = JSON.parse($req.body);
+        return data.v;
+    } catch (e) {
+        return "caught";
+    })",
+                                   {}, true, R"({"v":"ok"})");
+    ASSERT_TRUE(parsed.compiled) << parsed.compile_error;
+    ASSERT_TRUE(parsed.is_value);
+    EXPECT_EQ(parsed.text, "ok");
+
+    // Truncated JSON raises a catchable SyntaxError.
+    const ExecOutcome truncated = run(R"(try {
+        let data = JSON.parse($req.body);
+        return data.v;
+    } catch (e) {
+        return "caught";
+    })",
+                                      {}, true, R"({"v":"cut-off)");
+    ASSERT_TRUE(truncated.compiled) << truncated.compile_error;
+    ASSERT_TRUE(truncated.is_value);
+    EXPECT_EQ(truncated.text, "caught");
+}
+
+TEST_F(EdgeFunctionLibraryTest, BodyConstantReadErrorRaisesCatchableException) {
+    const ExecOutcome uncaught = run("return $req.body;", {}, true, {}, fiber::common::IoErr::ConnReset);
+    ASSERT_TRUE(uncaught.compiled) << uncaught.compile_error;
+    EXPECT_TRUE(uncaught.is_exception);
+
+    const ExecOutcome caught = run(R"(try { return $req.body; } catch (e) { return "read-failed"; })", {}, true, {},
+                                   fiber::common::IoErr::TimedOut);
+    ASSERT_TRUE(caught.compiled) << caught.compile_error;
+    ASSERT_TRUE(caught.is_value);
+    EXPECT_EQ(caught.text, "read-failed");
 }
 
 TEST(EdgeFunctionLibrary, RouteConstantNamespacesCompileExceptContextAndPath) {

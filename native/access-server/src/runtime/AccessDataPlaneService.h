@@ -43,6 +43,7 @@ struct AccessDataPlaneOptions {
     std::size_t default_max_request_body_size = 0;
     bool test_mode = false;
     bool edge_function_fail_close = false;
+    std::size_t edge_function_body_prefix_bytes = kDefaultEdgeFunctionBodyPrefixBytes;
 };
 
 class AccessDataPlaneService final : public common::NonCopyable, public common::NonMovable {

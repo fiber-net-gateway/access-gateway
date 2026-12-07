@@ -259,14 +259,14 @@ test('compilePreview reports field-level issues without calling the validator', 
   assert.equal(requests.length, 0)
 })
 
-test('compilePreview compiles each function in its declared phase', async () => {
+test('compilePreview compiles enabled scripts including $req.body references', async () => {
   const { validator, requests } = validatorFake()
   const service: EdgeFunctionService = new DefaultEdgeFunctionService(
     draftsFake(),
     environmentsFake(),
     validator,
   )
-  const twoPhases: EdgeFunctionsDraft = {
+  const draft: EdgeFunctionsDraft = {
     schemaVersion: 1,
     functions: [
       {
@@ -278,28 +278,21 @@ test('compilePreview compiles each function in its declared phase', async () => 
       {
         name: 'body-scan',
         enabled: true,
-        phase: 'request_body',
         script: 'if (strings.match($req.body, "x")) { resp.send(403, "no"); } return true;',
         projects: { include: ['*'] },
       },
     ],
   }
 
-  const view = await service.compilePreview(actor, twoPhases, 'request-1')
+  const view = await service.compilePreview(actor, draft, 'request-1')
 
   assert.deepEqual(
-    requests.map((request) => [request.phase, Buffer.from(request.payload).toString('utf8')]),
-    [
-      [undefined, 'return true;'],
-      ['request_body', twoPhases.functions[1]!.script],
-    ],
+    requests.map((request) => Buffer.from(request.payload).toString('utf8')),
+    ['return true;', draft.functions[1]!.script],
   )
   assert.deepEqual(
-    view.functions.map((fn) => [fn.name, fn.phase]),
-    [
-      ['head-guard', 'request_head'],
-      ['body-scan', 'request_body'],
-    ],
+    view.functions.map((fn) => fn.name),
+    ['head-guard', 'body-scan'],
   )
 })
 

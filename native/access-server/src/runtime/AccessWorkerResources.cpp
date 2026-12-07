@@ -33,6 +33,7 @@ AccessWorkerResources::AccessWorkerResources(event::EventLoopGroup &workers, con
                      .gray_matcher = cluster_matcher,
                      .test_mode = options.test_mode,
                      .edge_function_fail_close = options.edge_function_fail_close,
+                     .edge_function_body_prefix_bytes = options.edge_function_body_prefix_bytes,
              },
              executor_.adapter()),
     metrics_(workers, options.runtime_metrics), cat_client_(options.cat_client),

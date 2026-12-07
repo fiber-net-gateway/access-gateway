@@ -138,9 +138,6 @@ public:
     void record_edge_function_sampled_out(std::string_view function, std::string_view project) noexcept {
         observability_.record_edge_function_sampled_out(function, project);
     }
-    void record_edge_function_body_skipped(std::string_view project, std::string_view reason) noexcept {
-        observability_.record_edge_function_body_skipped(project, reason);
-    }
     void record_edge_function_body_buffered(std::uint64_t bytes) noexcept {
         observability_.record_edge_function_body_buffered(bytes);
     }
@@ -182,6 +179,8 @@ public:
     [[nodiscard]] const http_script::ScriptExchangeCtx &script_context() const noexcept {
         return execution_.script_context();
     }
+    [[nodiscard]] PrefetchedRequestBody &prefetched_body() noexcept { return execution_.prefetched_body(); }
+    [[nodiscard]] const PrefetchedRequestBody &prefetched_body() const noexcept { return execution_.prefetched_body(); }
     [[nodiscard]] http::HttpHeaders &response_headers() noexcept { return execution_.response_headers(); }
     [[nodiscard]] const http::HttpHeaders &response_headers() const noexcept { return execution_.response_headers(); }
     [[nodiscard]] http::HttpResponseWriter &response_writer() noexcept { return response_writer_; }

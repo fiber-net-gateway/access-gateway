@@ -19,7 +19,7 @@ const accessConfigLimitsSchema = {
   additionalProperties: false,
   required: ['schemaVersion', 'projectList', 'projectRoute', 'grayRules', 'edgeFunctions'],
   properties: {
-    schemaVersion: { type: 'integer', const: 6 },
+    schemaVersion: { type: 'integer', const: 7 },
     projectList: {
       type: 'object',
       additionalProperties: false,
@@ -118,7 +118,6 @@ const accessConfigLimitsSchema = {
         'maxCidrsPerDirective',
         'maxCidrBytes',
         'maxInputFieldBytes',
-        'maxBodyPhaseBytes',
       ],
       properties: {
         maxPayloadBytes: positiveIntegerSchema,
@@ -133,7 +132,6 @@ const accessConfigLimitsSchema = {
         maxCidrsPerDirective: positiveIntegerSchema,
         maxCidrBytes: positiveIntegerSchema,
         maxInputFieldBytes: positiveIntegerSchema,
-        maxBodyPhaseBytes: positiveIntegerSchema,
       },
     },
   },

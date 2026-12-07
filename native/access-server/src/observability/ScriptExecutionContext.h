@@ -3,6 +3,8 @@
 
 #include <string_view>
 
+#include "../execution/PrefetchedRequestBody.h"
+
 #include <fiber/http/HttpExchange.h>
 #include <fiber/http/HttpHeaders.h>
 #include <fiber/http_script/ScriptExchangeCtx.h>
@@ -27,6 +29,8 @@ public:
 
     [[nodiscard]] http_script::ScriptExchangeCtx &script_context() noexcept { return script_context_; }
     [[nodiscard]] const http_script::ScriptExchangeCtx &script_context() const noexcept { return script_context_; }
+    [[nodiscard]] PrefetchedRequestBody &prefetched_body() noexcept { return prefetched_body_; }
+    [[nodiscard]] const PrefetchedRequestBody &prefetched_body() const noexcept { return prefetched_body_; }
     [[nodiscard]] http::HttpHeaders &response_headers() noexcept { return response_headers_; }
     [[nodiscard]] const http::HttpHeaders &response_headers() const noexcept { return response_headers_; }
     [[nodiscard]] http::HttpExchange &exchange() const noexcept { return script_context_.exchange(); }
@@ -36,6 +40,7 @@ public:
 
 private:
     script::GcHeap script_heap_;
+    PrefetchedRequestBody prefetched_body_;
     http_script::ScriptExchangeCtx script_context_;
     http::HttpHeaders response_headers_;
 };

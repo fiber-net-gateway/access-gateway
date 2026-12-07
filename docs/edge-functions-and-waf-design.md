@@ -1,6 +1,6 @@
 # 边缘函数与 WAF 设计
 
-- 状态：P1（native 数据面）、P2（server/web WAF 控制面，e5925f7）、P3 ③fail-close（908a1d2）、④起手规则包（ca691d8）、⑤命中统计页（a093da2）、②手写边缘函数开放（草稿存储 8404ea0 + 多函数发布 969c214 + 控制台 70b26ad）均已实施；剩 P3 ①body phase。2026-11-06 修订（slug `name` 身份 + 挂载级 `ratio` 采样）已随 P2 落地。 2026-11-07 修订（挂载拍平到函数条目 + `replaces` 版本灰度 + 抽签键改用解析后的客户端地址，limits schemaVersion 6）同日落地。
+- 状态：P1（native 数据面）、P2（server/web WAF 控制面，e5925f7）、P3 全部子项均已实施。2026-11-06 修订（slug `name` 身份 + 挂载级 `ratio` 采样）、2026-11-07 修订（挂载拍平到函数条目 + `replaces` 版本灰度 + 抽签键改用解析后的客户端地址，limits schemaVersion 6）已落地；2026-12-07 修订（取消两阶段拆分与 `edge_function_body` 开关，全部边缘函数统一在路由前执行，`$req.body` 改为按需异步常量并带前缀缓存重放，limits schemaVersion 7）已落地。
 - 日期：2026-11-05（修订：2026-11-06）
 - 适用范围：`native/access-server/`（边缘函数执行钩子）、`server/`（WAF 规则模型 + 代码生成器 + 发布资源）、`web/`（WAF 管理页）
 - 分层结论：**数据面不理解 WAF**。数据面只提供通用的"边缘函数"钩子；WAF 是控制面的第一个编译目标，规则在发布前被组合并生成一段 Fiber 脚本，作为普通边缘函数下发执行。
@@ -94,7 +94,6 @@ WAF/边缘函数是全新能力，**没有 Java wire 兼容包袱**：错误码�
 | ------------------ | --------------- | ---- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | `name`             | string          | 是   | `[a-z0-9-]` 1-64 字节，首尾必须字母数字，索引内唯一（重复 = conflict） | slug 身份；脚本 Data ID = `ploto.unified-access.edge-function.` + `name`，watcher/validator 派生，不上线 |
 | `sha256`           | string          | 是   | 恰 64 个小写十六进制字符                                               | 对发布写入的脚本文本字节（UTF-8）计算；内容寻址编译缓存的键；watcher 逐脚本校验                          |
-| `phase`            | string          | 否   | `"request_head"`（缺省）或 `"request_body"`，其它拒绝                  | 执行阶段（P3 ①，已实施）：head 阶段脚本引用 `$req.body` 编译失败（fail-closed）；body 阶段语义见 §3.2    |
 | `projects`         | object          | 是   |                                                                        | 项目名选择器                                                                                             |
 | `projects.include` | array\<string\> | 是   | ≥ 1 条，≤ 256 条                                                       | 项目名 glob；先命中 include，再被 exclude 否决                                                           |
 | `projects.exclude` | array\<string\> | 否   | ≤ 256 条，默认 `[]`                                                    | 否决名单                                                                                                 |
@@ -154,15 +153,17 @@ gray matcher → host match → host policy（X-Entry / HTTPS 强制）→ 【�
 5. 未挂载函数的项目零成本（索引为空，不进入任何脚本路径）。
 6. 函数异常/中止：fail-open（§6）。
 
-**body 阶段管线锚点（P3 ①，已实施）**：`request_body` 函数在 route match 命中后、代理执行前运行，且仅当**该路由为 PROXY 且配置 `edge_function_body: true`**（route YAML 字段，wire `edge_function_body` 可空 Java bool）。门前依次为：
+**按需请求体前缀读取（2026-12-07 修订，取代原两阶段 `request_body` 与路由 `edge_function_body`）**：全部边缘函数统一在 host policy 之后、route match 之前执行。`$req.body` 作为异步常量（`AsyncConstant`）注册在 `EdgeFunctionLibrary`：
 
-1. 项目未挂载任何 body 阶段函数（快照双链：head 链在路由前、body 链在路由后，`mounted_body_for`）——零成本，不读交换状态；
-2. 路由非 PROXY（`not_proxy`）或未 opt-in（`route_opt_out`）——跳过，不触碰请求体；
-3. content-type 白名单（`content_type`）——固定代码表 v1：`application/json`、`application/x-www-form-urlencoded`、`text/plain`、`application/xml`、`text/xml`（按 `;` 截参数、去空白、ASCII 大小写不敏感）；无 content-type 头同样跳过；
-4. 声明式 Content-Length 超上限（`content_length`，`maxBodyPhaseBytes`）——跳过，不读一个字节；
-5. 流式读取超过上限（`stream_overflow`）——**保留已缓冲前缀、跳过函数**，前缀 + 未读尾部照常拼进上游请求：缓冲对无上限上传也有界（219 大文件分块上传的前车之鉴，绝不全量缓冲）；未溢出则函数以 `$req.body` 常量（原生字符串零拷贝视图）求值，缓冲副本随后重放进代理（prefetch 链先于交换读被消费，预算/完整性分类与真实读一致）。
-
-全部跳过原因进 `access_server_function_body_skipped_total{project, reason}`（动态序列 LRU 2048），缓冲字节数进 `access_server_function_body_buffered_bytes_total`。预读用与代理 body 管道相同的空闲超时（`max(60s, route timeout)`），慢涓流不会钉死 worker 槽。空 body + 命中白名单 content-type 仍执行函数（`$req.body` 为空串）。
+1. 只有脚本运行期实际求值 `$req.body` 时才触发读流；未命中前置条件（如 GET、路径不符、采样未命中）的请求零请求体 I/O、零缓冲；
+2. 首次求值时从 `exchange.read_body()` 预读至多 `ACCESS_SERVER_EDGE_FUNCTION_BODY_PREFIX_BYTES`（默认 10 KiB，设为 0 禁用预读并返回空串）字节进入请求级 `PrefetchedRequestBody`：若首个可读 `IoBuf` 已连续覆盖前缀则直接 `retain_slice` 零拷贝共享，跨多节点时才申请单个连续 `IoBuf` 拷贝拼接并合并重放链；脚本侧以 `native_string`（`BorrowedString`，零 GC 堆分配）返回，同请求内多次访问或后续函数直接命中记忆化视图，全部边缘函数执行完毕后立即释放前缀 `IoBuf` 句柄以免长响应固定底层读缓冲；
+3. 不内置 Content-Type 白名单，脚本可按需先检查 `$header.content_type` 再访问 `$req.body`；无体请求（`None`、`Content-Length: 0`）或 raw 流直接返回空串；
+4. **`Expect: 100-continue` 协同（HTTP/1.1+、H2、H3）**：
+   - 边缘函数求值 `$req.body` 时若请求携带 `Expect: 100-continue` 且存在非空请求体：当全局默认上限 `ACCESS_SERVER_DEFAULT_MAX_REQUEST_BODY_SIZE > 0` 且声明的 `Content-Length` 超过该上限时，**不发送 `100 Continue`**、`$req.body` 返回空串，交由后续路由策略决定返回 `413` 或按更高路由级 `max_client_body_size` 放行；否则提前发送一次 `100 Continue` 后读取前缀；
+   - 路由匹配与全部本地 4xx 前置检查（路由 CIDR、`max_client_body_size`、压缩协商 `406`、`SCRIPT` 路由体帧检查）通过后，若尚未发送 `100 Continue`，立即发送一次再进入 `PROXY` / `SCRIPT` / `RESPONSE`（全请求至多发送一次）；
+   - 未发送 `100 Continue` 即提前结束响应（4xx/5xx、HTTPS 301/302、边缘函数 `resp.send`）时对 HTTP/1.1 使用 `Connection: close`（RFC 9110 §10.1.1），避免连接在 `drain_unread_body` 上等待客户端永不发送的请求体；
+5. 超过前缀上限的请求体返回前 N 字节（`JSON.parse($req.body)` 对被截断的 JSON 抛出可捕获的 `SyntaxError`）；
+6. 已预读字节缓存在请求级 `PrefetchedRequestBody` 中直到下游消费完成：**PROXY**（`ProxyRequestBodyReader`）、**SCRIPT**（经 `ScriptExchangeCtx` 的 `ScriptRequestBody`）与 **RESPONSE**（`ResponseExecutor::discard_request_body`）均优先 `take` 缓存前缀，耗尽后无缝衔接 `exchange.read_body()` 读取未读尾部。缓冲字节数计入 `access_server_function_body_buffered_bytes_total`。
 
 ### 3.3 v1 执行契约（写死，只增不收）
 
@@ -172,7 +173,7 @@ gray matcher → host match → host policy（X-Entry / HTTPS 强制）→ 【�
 | 2   | 提前响应：`resp.*` 全量可用                                                                                                                                                           | 复用现有 route script 语义                                                                                                                                                                                                                                                                                                                                                                                                         |
 | 3   | 事件上报：仅 `ctx.report(event, label)`                                                                                                                                               | 新增宿主函数，见 §3.5                                                                                                                                                                                                                                                                                                                                                                                                              |
 | 4   | CIDR 集合：`directive x = cidr "…"; x.contains(ip)`                                                                                                                                   | app 侧脚本扩展，见 §3.4                                                                                                                                                                                                                                                                                                                                                                                                            |
-| 5   | 不消费 body：`req.readJson/readBinary/discardBody` 不可用；`$req.body` 常量仅 body 阶段存在                                                                                           | 前置函数使用**受限 Library** 编译：不注册 body 读取函数。函数名为编译期静态解析，未注册即编译失败——fail-closed。P3 ① 起 Library 按 phase 编译：body 阶段把 `$req.body` 注册为指向缓冲副本的零拷贝原生字符串常量；head 阶段不注册（引用即编译失败，与 fail-closed 同构），编译缓存键 = `<sha256>:<phase>`                                                                                                                           |
+| 5   | 不可直接消费流：`req.readJson/readBinary/discardBody` 不可用；`$req.body` 为按需异步常量                                                                                              | 使用**受限 Library** 编译：不注册 `req.readJson/readBinary/discardBody`（引用即编译失败，fail-closed）。`$req.body` 注册为 `AsyncConstant`，首次求值按需预读至多 `ACCESS_SERVER_EDGE_FUNCTION_BODY_PREFIX_BYTES`（默认 10 KiB）并缓存重放给后续路由消费，编译缓存键为 `<sha256>`                                                                                                                                                   |
 | 6   | 无上游访问：不注册 `http` directive                                                                                                                                                   | 同上，函数不能发起上游请求、不能变代理                                                                                                                                                                                                                                                                                                                                                                                             |
 | 7   | 无函数间通信、无可变上下文                                                                                                                                                            | 无对应 API                                                                                                                                                                                                                                                                                                                                                                                                                         |
 

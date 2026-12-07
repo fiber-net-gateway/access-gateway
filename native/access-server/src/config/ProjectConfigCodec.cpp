@@ -174,7 +174,6 @@ bool decode_route_config(JsonDecodeContext &ctx, RouteConfig &out, const Project
             optional_field<&RouteConfig::max_client_body_size, "max_client_body_size">(decode_data_size),
             optional_field<&RouteConfig::max_proxy_body_size, "max_proxy_body_size">(decode_data_size),
             optional_field<&RouteConfig::websocket_timeout_millis, "websocket_timeout">(decode_duration_millis),
-            optional_field<&RouteConfig::edge_function_body, "edge_function_body">(decode_nullable_java_bool),
             optional_field<&RouteConfig::flush, "flush">(decode_nullable_java_bool),
             optional_field<&RouteConfig::allows, "allows">(allows),
             optional_field<&RouteConfig::script, "script">(decode_nullable_java_string),

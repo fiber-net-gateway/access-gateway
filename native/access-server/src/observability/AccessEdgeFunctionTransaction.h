@@ -10,8 +10,6 @@
 
 namespace fiber::access_server {
 
-enum class EdgeFunctionPhase : std::uint8_t;
-
 // Move-only request-scope CAT transaction for one edge-function execution
 // (type "Access.EdgeFunction", name = the function slug). Execution cost rides
 // as data tags: the wall duration is computed by the CAT client at complete(),
@@ -32,9 +30,6 @@ public:
 
     [[nodiscard]] bool valid() const noexcept;
 
-    // Which mount chain the execution belongs to: the same function may run in
-    // both phases for one request, which produces two transactions.
-    void add_phase(EdgeFunctionPhase phase) noexcept;
     // Heap cost between two stats() snapshots taken around one execution.
     // alloc_bytes is this execution's gross requested-byte churn (the primary
     // cost signal); heap_bytes is the net retained delta, which can go

@@ -126,6 +126,7 @@ AccessDataPlaneService::prepare(AccessControlPlaneReady ready) noexcept {
                     .cat_client = cat_client_,
                     .test_mode = options_.test_mode,
                     .edge_function_fail_close = options_.edge_function_fail_close,
+                    .edge_function_body_prefix_bytes = options_.edge_function_body_prefix_bytes,
                     .http_server = options_.http_server,
                     .http3_alt_svc =
                             options_.http_server.http3_enabled

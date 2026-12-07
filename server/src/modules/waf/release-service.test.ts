@@ -495,14 +495,13 @@ test('create refuses a handwritten function the WAF now owns the name of', async
   assert.deepEqual(created, [])
 })
 
-test('create carries request_body phase onto the wire and validates scripts per phase', async () => {
+test('create validates and publishes scripts referencing $req.body without a phase field', async () => {
   const functionsDraft: EdgeFunctionsDraft = {
     schemaVersion: 1,
     functions: [
       {
         name: 'body-scan',
         enabled: true,
-        phase: 'request_body',
         script:
           'if (strings.match($req.body, "forbidden")) { resp.send(403, "no"); }\nreturn true;',
         projects: { include: ['*'] },
@@ -511,7 +510,6 @@ test('create carries request_body phase onto the wire and validates scripts per 
       {
         name: 'head-guard',
         enabled: true,
-        phase: 'request_head',
         script: 'return true;',
         projects: { include: ['*'] },
         priority: 300,
@@ -523,30 +521,11 @@ test('create carries request_body phase onto the wire and validates scripts per 
 
   const plan = created?.[0]?.plan
   assert.ok(plan)
-  // Only the non-default phase appears on the wire (canonical bytes stay
-  // minimal); an explicit request_head is the same as omitting it.
-  // Order: the waf-core mount priority 100 first, then the 300s by name.
   assert.deepEqual(
-    plan.functions.map((entry) => [entry.name, entry.phase ?? null]),
-    [
-      ['waf-core', null],
-      ['body-scan', 'request_body'],
-      ['head-guard', null],
-    ],
+    plan.functions.map((entry) => entry.name),
+    ['waf-core', 'body-scan', 'head-guard'],
   )
-  assert.deepEqual(
-    plan.scripts.map((entry) => [entry.name, entry.phase ?? null]),
-    [
-      ['waf-core', null],
-      ['body-scan', 'request_body'],
-      ['head-guard', null],
-    ],
-  )
-  // The script validations run per phase; only body-scan compiles as body.
-  assert.deepEqual(
-    requests.filter((r) => r.kind === 'edge_function_script').map((r) => r.phase ?? null),
-    [null, 'request_body', null],
-  )
+  assert.equal(requests.filter((r) => r.kind === 'edge_function_script').length, 3)
 })
 
 test('create publishes handwritten functions even when the WAF policy unmounts', async () => {
@@ -886,7 +865,7 @@ test('currentEdgeFunctions returns the live index and script bytes from rnacos',
         EDGE_FUNCTIONS_DATA_ID,
         liveIndexValue([
           { name: 'waf', sha256: 'a'.repeat(64), ...liveMount },
-          { name: 'body-scan', sha256: 'a'.repeat(64), phase: 'request_body', ...liveMount },
+          { name: 'body-scan', sha256: 'a'.repeat(64), ...liveMount },
           { name: 'body-next', sha256: 'a'.repeat(64), ...liveMount, ratio: 300, replaces: 'waf' },
         ]),
       ],
@@ -921,7 +900,6 @@ test('currentEdgeFunctions returns the live index and script bytes from rnacos',
     {
       name: 'waf',
       sha256: 'a'.repeat(64),
-      phase: null,
       ...liveMount,
       ratio: null,
       replaces: null,
@@ -929,7 +907,6 @@ test('currentEdgeFunctions returns the live index and script bytes from rnacos',
     {
       name: 'body-scan',
       sha256: 'a'.repeat(64),
-      phase: 'request_body',
       ...liveMount,
       ratio: null,
       replaces: null,
@@ -937,7 +914,6 @@ test('currentEdgeFunctions returns the live index and script bytes from rnacos',
     {
       name: 'body-next',
       sha256: 'a'.repeat(64),
-      phase: null,
       ...liveMount,
       ratio: 300,
       replaces: 'waf',

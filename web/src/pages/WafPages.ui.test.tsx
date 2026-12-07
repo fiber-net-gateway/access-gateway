@@ -159,7 +159,6 @@ const edgeFunctions = {
       {
         name: 'waf-core',
         sha256: '1'.repeat(64),
-        phase: null,
         projects: { include: ['*'], exclude: ['api.example.com', 'legacy.example.com'] },
         priority: 100,
         ratio: null,
@@ -168,7 +167,6 @@ const edgeFunctions = {
       {
         name: 'old-fn',
         sha256: '9'.repeat(64),
-        phase: 'request_body',
         projects: { include: ['*'], exclude: [] },
         priority: 500,
         ratio: null,
@@ -216,7 +214,6 @@ const edgeCompilePreview = {
   functions: [
     {
       name: 'bot-trap',
-      phase: 'request_head',
       scriptSha256: 'b'.repeat(64),
       scriptValid: true,
       errors: [],
@@ -934,30 +931,10 @@ describe('WAF console pages', () => {
       expect(body.draft.functions[0]?.ratio).toBe(5000)
     })
 
-    // Switching the function to the request_body phase annotates the editor,
-    // rides the compile preview, and reaches the saved draft.
-    const phaseSelect = screen.getByRole('combobox', { name: '函数 bot-trap 执行阶段' })
-    await user.selectOptions(phaseSelect, 'request_body')
-    expect(screen.getByText(/\$req\.body 仅在该阶段可引用/u)).toBeTruthy()
-    await waitFor(() => {
-      const calls = fetchMock.mock.calls.filter(
-        ([url, init]) =>
-          url === '/api/waf/edge-functions/compile-preview' && init?.method === 'POST',
-      )
-      const phased = calls.some((call) => {
-        const body = JSON.parse(String(call?.[1]?.body)) as {
-          functions: { phase?: string; script: string }[]
-        }
-        return body.functions[0]?.phase === 'request_body'
-      })
-      expect(phased).toBe(true)
-    })
-
     // The live rnacos snapshot stays visible below the authoring surface.
     expect(screen.getByText('索引版本：5')).toBeTruthy()
     expect(screen.getByText(/exclude=api\.example\.com,legacy\.example\.com/u)).toBeTruthy()
     expect(screen.getByText(/old-fn/u)).toBeTruthy()
-    expect(screen.getByText(/请求体阶段/u)).toBeTruthy()
   })
 
   test('starts a version canary and only promotes it once removing the target is a no-op', async () => {

@@ -1,5 +1,6 @@
 #include "ResponseExecutor.h"
 #include "../observability/AccessRequestTelemetry.h"
+#include "PrefetchedRequestBody.h"
 
 #include <fiber/http/HttpBodySpec.h>
 #include <fiber/http/HttpExchange.h>
@@ -64,6 +65,7 @@ async::Task<Result<void>> send_response(http::HttpExchange &exchange, const Prep
 }
 
 async::Task<common::IoResult<BodyDiscardStatus>> discard_request_body(http::HttpExchange &exchange,
+                                                                      PrefetchedRequestBody *prefetched_body,
                                                                       std::size_t max_request_body_size,
                                                                       std::chrono::milliseconds timeout) noexcept {
     const http::HttpBodySpec body_spec = exchange.request_body_spec();
@@ -74,7 +76,8 @@ async::Task<common::IoResult<BodyDiscardStatus>> discard_request_body(http::Http
 
     std::size_t consumed = 0;
     for (;;) {
-        auto chunk = co_await exchange.read_body(4096, timeout);
+        auto chunk = prefetched_body != nullptr ? co_await prefetched_body->read_body(4096, timeout)
+                                                : co_await exchange.read_body(4096, timeout);
         if (!chunk) {
             co_return std::unexpected(chunk.error());
         }
@@ -94,8 +97,10 @@ async::Task<common::IoResult<BodyDiscardStatus>> discard_request_body(http::Http
 
 async::Task<Result<void>> ResponseExecutor::execute(http::HttpExchange &exchange, const CompiledRoute &route,
                                                     AccessRequestTelemetry &telemetry, TemplateEvaluator evaluator,
-                                                    std::size_t max_request_body_size) const noexcept {
-    auto discard_result = co_await discard_request_body(exchange, max_request_body_size, options_.body_timeout);
+                                                    std::size_t max_request_body_size,
+                                                    PrefetchedRequestBody *prefetched_body) const noexcept {
+    auto discard_result =
+            co_await discard_request_body(exchange, prefetched_body, max_request_body_size, options_.body_timeout);
     if (!discard_result) {
         co_return std::unexpected(Err::from_error(discard_result.error()));
     }

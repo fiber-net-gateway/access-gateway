@@ -567,6 +567,7 @@ void EdgeFunctionLibrary::register_response_writers() {
 const EdgeFunctionLibrary::ExtOps &EdgeFunctionLibrary::ops() noexcept {
     static const ExtOps kOps{
             .resolve_constant = &EdgeFunctionLibrary::resolve_constant_op,
+            .resolve_async_constant = &EdgeFunctionLibrary::resolve_async_constant_op,
             .resolve_directive_def = &EdgeFunctionLibrary::resolve_directive_def_op,
     };
     return kOps;
@@ -581,6 +582,11 @@ EdgeFunctionLibrary::resolve_directive_def_op(void *ctx, std::string_view type, 
 const script::Library::HostCallable *
 EdgeFunctionLibrary::resolve_constant_op(void *ctx, std::string_view namespace_name, std::string_view key) {
     return static_cast<EdgeFunctionLibrary *>(ctx)->resolve_constant(namespace_name, key);
+}
+
+const script::Library::HostCallable *
+EdgeFunctionLibrary::resolve_async_constant_op(void *ctx, std::string_view namespace_name, std::string_view key) {
+    return static_cast<EdgeFunctionLibrary *>(ctx)->resolve_async_constant(namespace_name, key);
 }
 
 script::Library::DirectiveDef *
@@ -633,19 +639,6 @@ EdgeFunctionLibrary::resolve_directive_def(std::string_view type, std::string_vi
 
 const script::Library::HostCallable *EdgeFunctionLibrary::resolve_constant(std::string_view namespace_name,
                                                                            std::string_view key) {
-    // $req.body is the only body-phase surface (design §3.3): a native-string
-    // view over the handler-prefetched bytes. It resolves only while a
-    // request_body-phase script compiles — head-phase scripts that reference
-    // it fail to compile.
-    if (namespace_name == "$req" && key == "body" && body_phase_compile_) {
-        static const script::Library::HostCallable kBodyConstant{
-                .kind = script::Library::HostCallable::Kind::SyncConstant,
-                .userdata = nullptr,
-                .constant = &EdgeFunctionLibrary::body_constant_fn,
-                .debug_name = "$req.body",
-        };
-        return &kBodyConstant;
-    }
     if (namespace_name != "$ctx") {
         return nullptr;
     }
@@ -677,6 +670,20 @@ const script::Library::HostCallable *EdgeFunctionLibrary::resolve_constant(std::
     return nullptr;
 }
 
+const script::Library::HostCallable *EdgeFunctionLibrary::resolve_async_constant(std::string_view namespace_name,
+                                                                                 std::string_view key) {
+    if (namespace_name == "$req" && key == "body") {
+        static const script::Library::HostCallable kBodyAsyncConstant{
+                .kind = script::Library::HostCallable::Kind::AsyncConstant,
+                .userdata = nullptr,
+                .async_constant = &EdgeFunctionLibrary::body_constant_fn,
+                .debug_name = "$req.body",
+        };
+        return &kBodyAsyncConstant;
+    }
+    return nullptr;
+}
+
 script::AbiResult EdgeFunctionLibrary::ctx_constant_fn(void *userdata,
                                                        const script::Library::HostCallFrame &frame) noexcept {
     const auto *ref = static_cast<const edge_ctx_detail::FieldRef *>(userdata);
@@ -694,17 +701,24 @@ script::AbiResult EdgeFunctionLibrary::ctx_constant_fn(void *userdata,
     }
 }
 
-script::AbiResult EdgeFunctionLibrary::body_constant_fn(void * /*userdata*/,
+script::AsyncTask EdgeFunctionLibrary::body_constant_fn(void * /*userdata*/,
                                                         const script::Library::HostCallFrame &frame) noexcept {
     auto *edge = edge_context_of(frame);
-    if (edge == nullptr) {
-        return invalid_state();
+    GcHeap *heap = &frame.runtime;
+    if (edge == nullptr || heap == nullptr) {
+        co_return invalid_state();
     }
-    return native_string(edge->request_body);
+    auto body = co_await edge->read_request_body_prefix();
+    if (!body) {
+        if (body.error() == common::IoErr::NoMem) {
+            co_return AbiResult::abort(ScriptAbortReason::OutOfMemory);
+        }
+        co_return error_exn(*heap, "error read request body");
+    }
+    co_return native_string(*body);
 }
 
-std::expected<EdgeFunctionProgram, script::parse::ParseError> EdgeFunctionLibrary::compile(std::string_view source,
-                                                                                           EdgeFunctionPhase phase) {
+std::expected<EdgeFunctionProgram, script::parse::ParseError> EdgeFunctionLibrary::compile(std::string_view source) {
     if (source.size() > limits_.max_script_payload_bytes) {
         return std::unexpected(script::parse::ParseError{
                 .message = "edge-function script exceeds the configured byte limit",
@@ -712,7 +726,6 @@ std::expected<EdgeFunctionProgram, script::parse::ParseError> EdgeFunctionLibrar
         });
     }
     pending_directives_.clear();
-    body_phase_compile_ = phase == EdgeFunctionPhase::RequestBody;
     http_script::ConstPackage::Builder constants;
     // Empty path-variable set: $path.* is a compile error for edge functions,
     // and the http directive stays disabled (contract: no upstream access).
@@ -720,12 +733,10 @@ std::expected<EdgeFunctionProgram, script::parse::ParseError> EdgeFunctionLibrar
                                                                   /*http_directives_enabled=*/false);
     auto compiled = script::compile_script(library_, source, /*allow_assign=*/false);
     if (!compiled) {
-        body_phase_compile_ = false;
         return std::unexpected(std::move(compiled.error()));
     }
     auto package = constants.build();
     if (!package) {
-        body_phase_compile_ = false;
         return std::unexpected(script::parse::ParseError{
                 .message = "failed to finalize edge-function constant package",
                 .position = 0,
@@ -737,7 +748,6 @@ std::expected<EdgeFunctionProgram, script::parse::ParseError> EdgeFunctionLibrar
             .constants = std::move(package),
     };
     pending_directives_.clear();
-    body_phase_compile_ = false;
     return program;
 }
 

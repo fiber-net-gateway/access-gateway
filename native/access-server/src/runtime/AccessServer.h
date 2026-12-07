@@ -41,6 +41,7 @@ struct AccessServerOptions {
     cat::CatClient *cat_client = nullptr;
     bool test_mode = false;
     bool edge_function_fail_close = false;
+    std::size_t edge_function_body_prefix_bytes = kDefaultEdgeFunctionBodyPrefixBytes;
     AccessHttpListenerOptions http_server;
     std::string http3_alt_svc;
     bool plain_listen_enabled = false;

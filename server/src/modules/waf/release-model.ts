@@ -82,8 +82,6 @@ export interface QueueWafPublicationResult {
 export interface WafEdgeFunctionIndexEntryView {
   name: string
   sha256: string | null
-  /** 'request_body' or 'request_head' (including explicit); null = absent. */
-  phase: 'request_head' | 'request_body' | null
   projects: { include: readonly string[]; exclude: readonly string[] }
   priority: number | null
   /** Sticky sampling ratio; null = absent on the wire (default 10000). */

@@ -67,14 +67,6 @@ std::vector<std::string_view> mounted_names(const EdgeFunctionMountTable &table,
     return names;
 }
 
-std::vector<std::string_view> mounted_body_names(const EdgeFunctionMountTable &table, std::string_view project) {
-    std::vector<std::string_view> names;
-    for (const EdgeFunctionMounted &entry: table.mounted_body_for(project)) {
-        names.push_back(entry.name);
-    }
-    return names;
-}
-
 TEST(EdgeGlob, MatchesSingleStarSemantics) {
     EXPECT_TRUE(edge_glob_matches("*", "anything"));
     EXPECT_TRUE(edge_glob_matches("*", ""));
@@ -200,20 +192,6 @@ TEST(EdgeFunctionMountTable, ReplacesRespectsTheTargetsOwnRatio) {
     EXPECT_TRUE(covered_table->mounted_for("proj")[0].never_runs());
 }
 
-TEST(EdgeFunctionMountTable, ReplacesAppliesInsideTheBodyChain) {
-    EdgeFunctionIndexEntry stable = function("scan-v1", {"*"});
-    stable.phase = fiber::access_server::EdgeFunctionPhase::RequestBody;
-    EdgeFunctionIndexEntry next = canary("scan-v2", {"*"}, 300, "scan-v1");
-    next.phase = fiber::access_server::EdgeFunctionPhase::RequestBody;
-    EdgeFunctionsState state = state_with({stable, next});
-    const std::vector<std::string> projects = {"proj"};
-    auto table = build_table(state, projects);
-    const std::span<const EdgeFunctionMounted> body = table->mounted_body_for("proj");
-    ASSERT_EQ(body.size(), 2U);
-    EXPECT_EQ(body[0].bucket_begin, 300);
-    EXPECT_EQ(body[1].bucket_end, 300);
-}
-
 TEST(EdgeFunctionMountTable, PriorityOrderKeepsDeclarationTies) {
     EdgeFunctionsState state = state_with(
             {function("a", {"*"}, 5), function("b", {"*"}, 1), function("c", {"*"}, 5), function("d", {"*"}, 9)});
@@ -230,59 +208,6 @@ TEST(EdgeFunctionMountTable, PerProjectGroupsAreIndependent) {
     EXPECT_EQ(mounted_names(*table, "q"), std::vector<std::string_view>({"only-q"}));
     EXPECT_TRUE(table->mounted_for("r").empty());
     EXPECT_EQ(table->mounted_project_count(), 2U);
-}
-
-TEST(EdgeFunctionMountTable, BodyPhaseEntriesLandInTheBodyChain) {
-    EdgeFunctionIndexEntry head = function("waf", {"loan-web"}, 100);
-    EdgeFunctionIndexEntry body;
-    body.name = "body-scan";
-    body.phase = fiber::access_server::EdgeFunctionPhase::RequestBody;
-    body.projects.include = {"loan-web"};
-    body.priority = 50;
-    const EdgeFunctionsState state = state_with({head, body});
-    const std::vector<std::string> projects{"loan-web"};
-    const std::shared_ptr table = build_table(state, projects);
-    EXPECT_EQ(mounted_names(*table, "loan-web"), (std::vector<std::string_view>{"waf"}));
-    EXPECT_EQ(mounted_body_names(*table, "loan-web"), (std::vector<std::string_view>{"body-scan"}));
-}
-
-TEST(EdgeFunctionMountTable, BodyChainSortsByPriorityIndependently) {
-    EdgeFunctionIndexEntry low;
-    low.name = "body-low";
-    low.phase = fiber::access_server::EdgeFunctionPhase::RequestBody;
-    low.projects.include = {"loan-web"};
-    low.priority = 200;
-    EdgeFunctionIndexEntry high;
-    high.name = "body-high";
-    high.phase = fiber::access_server::EdgeFunctionPhase::RequestBody;
-    high.projects.include = {"loan-web"};
-    high.priority = 10;
-    EdgeFunctionIndexEntry head_between;
-    head_between.name = "head-between";
-    head_between.projects.include = {"loan-web"};
-    head_between.priority = 100;
-    const EdgeFunctionsState state = state_with({low, high, head_between});
-    const std::vector<std::string> projects{"loan-web"};
-    const std::shared_ptr table = build_table(state, projects);
-    // Head and body chains sort independently; a head function's priority
-    // never interleaves with the body chain.
-    EXPECT_EQ(mounted_names(*table, "loan-web"), (std::vector<std::string_view>{"head-between"}));
-    EXPECT_EQ(mounted_body_names(*table, "loan-web"), (std::vector<std::string_view>{"body-high", "body-low"}));
-}
-
-TEST(EdgeFunctionMountTable, BodyOnlyProjectStillExposesEmptyHeadChain) {
-    EdgeFunctionIndexEntry body;
-    body.name = "body-scan";
-    body.phase = fiber::access_server::EdgeFunctionPhase::RequestBody;
-    body.projects.include = {"trade-web"};
-    body.priority = 0;
-    const EdgeFunctionsState state = state_with({body});
-    const std::vector<std::string> projects{"trade-web"};
-    const std::shared_ptr table = build_table(state, projects);
-    EXPECT_TRUE(mounted_names(*table, "trade-web").empty());
-    EXPECT_EQ(mounted_body_names(*table, "trade-web"), (std::vector<std::string_view>{"body-scan"}));
-    // Unknown projects see neither chain.
-    EXPECT_TRUE(mounted_body_names(*table, "loan-web").empty());
 }
 
 TEST(EdgeFunctionMountTable, EmptyIndexUnmountsEverything) {

@@ -88,6 +88,7 @@ access_server_add_component(access_server_execution
     "${CMAKE_CURRENT_LIST_DIR}/src/execution/ProxyRequestPlan.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/execution/ProxyResponsePlan.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/execution/NetworkEntryHeaders.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/execution/PrefetchedRequestBody.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/execution/ProxyUpstreamConnection.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/execution/ResponseExecutor.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/execution/ResponsePlan.cpp"

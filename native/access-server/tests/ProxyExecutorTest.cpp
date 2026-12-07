@@ -2447,7 +2447,7 @@ TEST(ProxyExecutorTest, SplicesHandlerPrefetchedBodyIntoTheUpstreamRequest) {
     const auto mount_body_function = [](fiber::access_server::RouteConfigStore &store, std::string_view source) {
         fiber::access_server::EdgeFunctionLibrary library;
         fiber::access_server::EdgeFunctionsState state;
-        auto compiled = library.compile(source, fiber::access_server::EdgeFunctionPhase::RequestBody);
+        auto compiled = library.compile(source);
         EXPECT_TRUE(compiled.has_value()) << (compiled ? "" : compiled.error().message);
         if (!compiled) {
             return;
@@ -2456,15 +2456,12 @@ TEST(ProxyExecutorTest, SplicesHandlerPrefetchedBodyIntoTheUpstreamRequest) {
         state.programs.push_back(std::make_shared<fiber::access_server::EdgeFunctionProgram>(std::move(*compiled)));
         fiber::access_server::EdgeFunctionIndexEntry entry;
         entry.name = "probe";
-        entry.phase = fiber::access_server::EdgeFunctionPhase::RequestBody;
         entry.projects = fiber::access_server::EdgeFunctionProjectsSelector{.include = {"*"}};
         state.index.functions.push_back(std::move(entry));
         store.set_edge_functions(std::make_shared<fiber::access_server::EdgeFunctionsState>(std::move(state)));
     };
     const auto publish_route = [&](fiber::access_server::RouteConfigStore &store, std::uint16_t port) {
         auto config = project_config(port);
-        auto &route = **config.routes->begin();
-        route.edge_function_body = true;
         auto published = store.apply("orders", std::move(config));
         ASSERT_TRUE(published) << published.error().message;
     };
@@ -2547,7 +2544,8 @@ TEST(ProxyExecutorTest, SplicesHandlerPrefetchedBodyIntoTheUpstreamRequest) {
 
         fiber::access_server::RouteConfigStore store;
         publish_route(store, *port);
-        mount_body_function(store, "return true;");
+        // Evaluate $req.body so the prefix is prefetched, then pass through.
+        mount_body_function(store, "return length($req.body) > 0;");
 
         std::string output;
         std::promise<void> request_promise;

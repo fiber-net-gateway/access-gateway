@@ -1,7 +1,5 @@
 #include "AccessEdgeFunctionTransaction.h"
 
-#include "../config/AccessConfig.h"
-
 #include <array>
 #include <charconv>
 #include <limits>
@@ -25,17 +23,6 @@ void add_integer(cat::Transaction &transaction, std::string_view key, T value) n
     }
 }
 
-std::string_view phase_name(EdgeFunctionPhase phase) noexcept {
-    switch (phase) {
-        case EdgeFunctionPhase::RequestHead:
-            return "head";
-        case EdgeFunctionPhase::RequestBody:
-            return "body";
-        default:
-            return {};
-    }
-}
-
 } // namespace
 
 AccessEdgeFunctionTransaction::AccessEdgeFunctionTransaction(AccessEdgeFunctionTransaction &&other) noexcept :
@@ -54,14 +41,6 @@ AccessEdgeFunctionTransaction::operator=(AccessEdgeFunctionTransaction &&other) 
 AccessEdgeFunctionTransaction::~AccessEdgeFunctionTransaction() noexcept { cancel_pending(); }
 
 bool AccessEdgeFunctionTransaction::valid() const noexcept { return transaction_.valid(); }
-
-void AccessEdgeFunctionTransaction::add_phase(EdgeFunctionPhase phase) noexcept {
-    const std::string_view name = phase_name(phase);
-    if (!valid() || name.empty()) {
-        return;
-    }
-    (void) transaction_.add_data("phase", name);
-}
 
 void AccessEdgeFunctionTransaction::add_cost(const script::GcHeapStats &before,
                                              const script::GcHeapStats &after) noexcept {

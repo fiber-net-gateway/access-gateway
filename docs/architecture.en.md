@@ -161,26 +161,27 @@ flowchart TD
     D -- Hit --> F{Host Policy}
     F -- Entry Denied --> E2[403 ENTRY_ERROR]
     F -- HTTPS Redirect --> E3[301/302/307/308]
-    F -- Pass --> G[request_head Edge Functions]
+    F -- Pass --> G[Edge Functions (with lazy $req.body prefix prefetch)]
     G -- Response Sent --> Z[Done]
     G -- Continue --> H{Route Match: Path -> Method -> Condition}
     H -- Miss --> E4[404 URL_NOT_MATCHED]
     H -- Hit --> I{Route Policy}
     I -- Body Too Large --> E5[413 REQ_BODY_TOO_LARGE]
     I -- CIDR Denied --> E6[403 NOT_ALLOW_IP]
-    I -- Pass --> J[request_body Edge Functions]
-    J -- Response Sent --> Z
-    J -- Continue --> K[Compression Negotiation]
-    K --> L[Execute RESPONSE / PROXY / SCRIPT]
+    I -- Pass --> K[Compression Negotiation]
+    K --> L[Execute RESPONSE / PROXY / SCRIPT (replay prefetched prefix first)]
 ```
 
 Key ordering choices:
 
 - **Network boundary before scripts:** entry-network checks and HTTPS redirects run before any edge
   function.
-- **`request_head` before route matching:** protects unmatched scanner paths too.
-- **On-demand body buffering:** bodies stream directly unless a mounted `request_body` function
-  explicitly opts in on a `PROXY` route (capped at 1 MiB).
+- **Unified edge functions before route matching:** protects unmatched scanner paths too without a
+  separate body phase or per-route opt-in flag.
+- **On-demand body prefix prefetch:** `$req.body` is an async constant; bodies stream untouched
+  unless a script actually evaluates `$req.body`, which lazily buffers up to
+  `ACCESS_SERVER_EDGE_FUNCTION_BODY_PREFIX_BYTES` (default 10 KiB) and replays the cached prefix
+  ahead of the unread tail to PROXY, SCRIPT, and RESPONSE routes.
 
 ## 6. Routing and Upstream Selection
 

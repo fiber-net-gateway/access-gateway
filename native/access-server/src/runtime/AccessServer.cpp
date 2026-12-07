@@ -32,6 +32,7 @@ AccessServer::AccessServer(event::EventLoop &accept_loop, event::EventLoopGroup 
                               .cat_client = options.cat_client,
                               .test_mode = options.test_mode,
                               .edge_function_fail_close = options.edge_function_fail_close,
+                              .edge_function_body_prefix_bytes = options.edge_function_body_prefix_bytes,
                               .http3_alt_svc = std::move(options.http3_alt_svc),
                       }),
     http_options_(options.http_server), plain_options_(options.plain_http_server),

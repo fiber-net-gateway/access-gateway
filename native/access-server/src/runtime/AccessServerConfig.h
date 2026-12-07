@@ -97,6 +97,11 @@ public:
     // failing open into routing. Default false — a broken filter must not
     // take the gateway down.
     [[nodiscard]] bool edge_function_fail_close() const noexcept { return edge_function_fail_close_; }
+    // Maximum request-body prefix bytes lazily buffered when an edge function
+    // evaluates $req.body (default 10 KiB; 0 disables body prefetching).
+    [[nodiscard]] std::size_t edge_function_body_prefix_bytes() const noexcept {
+        return edge_function_body_prefix_bytes_;
+    }
     [[nodiscard]] const ClientMetadataResolverOptions &client_metadata_options() const noexcept {
         return client_metadata_options_;
     }
@@ -150,6 +155,7 @@ private:
                        AccessActivationEndpointOptions activation_endpoint_options,
                        std::chrono::milliseconds initial_config_timeout, std::size_t default_max_request_body_size,
                        std::size_t default_max_response_body_size, bool test_mode, bool edge_function_fail_close,
+                       std::size_t edge_function_body_prefix_bytes,
                        ClientMetadataResolverOptions client_metadata_options, std::string network_entry,
                        std::string access_log_directory, UpstreamTlsClientPolicy upstream_tls_client_policy,
                        std::chrono::milliseconds upstream_connect_timeout,
@@ -178,6 +184,7 @@ private:
     std::size_t default_max_response_body_size_ = 600U << 20U;
     bool test_mode_ = false;
     bool edge_function_fail_close_ = false;
+    std::size_t edge_function_body_prefix_bytes_ = kDefaultEdgeFunctionBodyPrefixBytes;
     ClientMetadataResolverOptions client_metadata_options_;
     std::string network_entry_;
     std::string access_log_directory_;

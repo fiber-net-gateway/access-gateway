@@ -106,39 +106,11 @@ TEST(EdgeFunctionConfigCodec, ParsesFullIndex) {
     EXPECT_TRUE(second.projects.exclude.empty());
 }
 
-TEST(EdgeFunctionConfigCodec, PhaseDefaultsToRequestHead) {
-    auto parsed = parse_edge_function_index_config(index_json("1", function_json("audit")));
-    ASSERT_TRUE(parsed.has_value());
-    ASSERT_TRUE(parsed->has_value());
-    ASSERT_EQ((*parsed)->functions.size(), 1U);
-    EXPECT_EQ((*parsed)->functions[0].phase, fiber::access_server::EdgeFunctionPhase::RequestHead);
-}
-
-TEST(EdgeFunctionConfigCodec, PhaseRequestBodyAccepted) {
-    auto parsed = parse_edge_function_index_config(
+TEST(EdgeFunctionConfigCodec, PhaseFieldRejectedAsUnknown) {
+    const AccessConfigError error = parse_error(
             R"({"version": 3, "functions": [)"
             R"({"name": "body-scan", "sha256": ")" +
             std::string(kValidSha256) + R"(", "phase": "request_body", "projects": {"include": ["loan-*"]}}]})");
-    ASSERT_TRUE(parsed.has_value());
-    ASSERT_TRUE(parsed->has_value());
-    ASSERT_EQ((*parsed)->functions.size(), 1U);
-    EXPECT_EQ((*parsed)->functions[0].phase, fiber::access_server::EdgeFunctionPhase::RequestBody);
-}
-
-TEST(EdgeFunctionConfigCodec, UnknownPhaseRejected) {
-    const AccessConfigError error = parse_error(R"({"version": 3, "functions": [)"
-                                                R"({"name": "body-scan", "sha256": ")" +
-                                                std::string(kValidSha256) +
-                                                R"(", "phase": "response", "projects": {"include": ["loan-*"]}}]})");
-    EXPECT_EQ(error.code, AccessConfigErrorCode::InvalidField);
-    EXPECT_EQ(error.field, "functions[0].phase");
-}
-
-TEST(EdgeFunctionConfigCodec, PhaseMustBeText) {
-    const AccessConfigError error =
-            parse_error(R"({"version": 3, "functions": [)"
-                        R"({"name": "body-scan", "sha256": ")" +
-                        std::string(kValidSha256) + R"(", "phase": 2, "projects": {"include": ["loan-*"]}}]})");
     EXPECT_EQ(error.code, AccessConfigErrorCode::InvalidField);
     EXPECT_EQ(error.field, "functions[0].phase");
 }
@@ -340,13 +312,6 @@ TEST(EdgeFunctionConfigCodec, ReplacesRejectsItselfAndMissingTargets) {
     const AccessConfigError missing = parse_error(index_json("1", canary_json("auth-v2", "auth-v1")));
     EXPECT_EQ(missing.code, AccessConfigErrorCode::InvalidField);
     EXPECT_EQ(missing.field, "functions[0].replaces");
-}
-
-TEST(EdgeFunctionConfigCodec, ReplacesRejectsAnotherPhase) {
-    const AccessConfigError error = parse_error(index_json(
-            "1", function_json("auth-v1") + ", " + canary_json("auth-v2", "auth-v1", R"(, "phase": "request_body")")));
-    EXPECT_EQ(error.code, AccessConfigErrorCode::Conflict);
-    EXPECT_EQ(error.field, "functions[1].replaces");
 }
 
 TEST(EdgeFunctionConfigCodec, ReplacesRejectsChains) {

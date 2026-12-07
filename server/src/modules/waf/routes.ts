@@ -366,7 +366,6 @@ const edgeFunctionDraftFunctionSchema = {
     name: edgeFunctionNameSchema,
     description: { type: 'string', minLength: 1, maxLength: 255 },
     enabled: { type: 'boolean' },
-    phase: { type: 'string', enum: ['request_head', 'request_body'] },
     script: { type: 'string', minLength: 1, maxLength: 1048576 },
     projects: {
       type: 'object',
@@ -441,10 +440,9 @@ const edgeFunctionCompilePreviewResponseSchema = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['name', 'phase', 'scriptSha256', 'scriptValid', 'errors'],
+        required: ['name', 'scriptSha256', 'scriptValid', 'errors'],
         properties: {
           name: { type: 'string' },
-          phase: { type: 'string', enum: ['request_head', 'request_body'] },
           scriptSha256: { type: 'string', pattern: '^[0-9a-f]{64}$' },
           scriptValid: { type: 'boolean' },
           errors: {
@@ -843,22 +841,10 @@ function registerWafReleaseRoutes(
                     items: {
                       type: 'object',
                       additionalProperties: false,
-                      required: [
-                        'name',
-                        'sha256',
-                        'phase',
-                        'projects',
-                        'priority',
-                        'ratio',
-                        'replaces',
-                      ],
+                      required: ['name', 'sha256', 'projects', 'priority', 'ratio', 'replaces'],
                       properties: {
                         name: { type: 'string' },
                         sha256: { type: ['string', 'null'] },
-                        phase: {
-                          type: ['string', 'null'],
-                          enum: ['request_head', 'request_body', null],
-                        },
                         projects: {
                           type: 'object',
                           additionalProperties: false,

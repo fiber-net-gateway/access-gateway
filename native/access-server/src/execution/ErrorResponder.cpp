@@ -85,13 +85,19 @@ async::Task<common::IoResult<void>> send_rendered(http::HttpExchange &exchange, 
     }
 
     const bool empty = rendered.body.empty();
+    // Rejecting a request with Expect: 100-continue before 100 Continue was
+    // emitted leaves an unread body the client will never transmit; close the
+    // connection so Http1Connection skips drain_unread_body (RFC 9110 §10.1.1).
+    const http::ResponseConnectionMode connection_mode = telemetry.prefetched_body().should_close_without_continue()
+                                                                 ? http::ResponseConnectionMode::Close
+                                                                 : http::ResponseConnectionMode::Auto;
     auto header_result = co_await telemetry.response_writer().send_header(
             {
                     .kind = http::OutgoingHeaderKind::Final,
                     .status_code = rendered.status,
                     .headers = &headers,
                     .body = http::HttpBodySpec::ContentLength(rendered.body.size()),
-                    .connection_mode = http::ResponseConnectionMode::Auto,
+                    .connection_mode = connection_mode,
                     .end_stream = empty,
             },
             timeout);

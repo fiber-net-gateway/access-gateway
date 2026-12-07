@@ -42,6 +42,7 @@ struct AccessWorkerResourcesOptions {
     cat::CatClient *cat_client = nullptr;
     bool test_mode = false;
     bool edge_function_fail_close = false;
+    std::size_t edge_function_body_prefix_bytes = kDefaultEdgeFunctionBodyPrefixBytes;
     std::string http3_alt_svc;
 };
 

@@ -37,15 +37,6 @@ export const EDGE_FUNCTION_PRIORITY_MAX = 1_000_000
 export const EDGE_FUNCTION_RATIO_MIN = 0
 export const EDGE_FUNCTION_RATIO_MAX = 10_000
 
-/**
- * Execution phase (wire "phase"; omitted = request_head). A request_body
- * function runs after the route matched, only for PROXY routes opted in via
- * the route-level edge_function_body flag, and may reference $req.body;
- * request_head scripts that reference $req.body fail the native compile.
- */
-export const EDGE_FUNCTION_PHASES = ['request_head', 'request_body'] as const
-export type EdgeFunctionPhase = (typeof EDGE_FUNCTION_PHASES)[number]
-
 export interface EdgeFunctionDraftFunction {
   /** Slug identity ([a-z0-9-], alphanumeric edges, ≤ 64 bytes). */
   readonly name: string
@@ -53,8 +44,6 @@ export interface EdgeFunctionDraftFunction {
   readonly description?: string
   /** Disabled functions stay in the draft but never reach the wire. */
   readonly enabled: boolean
-  /** Execution phase; omitted = request_head (the wire default). */
-  readonly phase?: EdgeFunctionPhase
   readonly script: string
   /** Project name globs: a project must match include and no exclude. */
   readonly projects: {

@@ -2,6 +2,7 @@
 #define FIBER_ACCESS_SERVER_ACCESS_REQUEST_HANDLER_H
 
 #include <fiber/async/Task.h>
+#include "../config/AccessConfigLimits.h"
 #include "../routing/AccessRouteSnapshot.h"
 #include "../routing/ProxyAddressSelector.h"
 #include "AccessResult.h"
@@ -15,10 +16,6 @@
 #include <string>
 #include <string_view>
 
-namespace fiber::mem {
-class IoBufChain;
-}
-
 namespace fiber::http {
 class HttpExchange;
 }
@@ -30,6 +27,7 @@ class ScriptExchangeCtx;
 namespace fiber::access_server {
 
 class AccessRequestTelemetry;
+class PrefetchedRequestBody;
 struct AccessRequestScriptAdapter {
     using ConditionFunction = bool (*)(void *context, http_script::ScriptExchangeCtx &script_context,
                                        const script::Script &program) noexcept;
@@ -63,6 +61,10 @@ struct AccessRequestHandlerOptions {
     // failing open into routing. Default stays fail-open — a broken WAF must
     // not take the gateway down.
     bool edge_function_fail_close = false;
+    // Maximum request-body prefix bytes read lazily on demand when an edge
+    // function evaluates $req.body. Zero disables body prefetching ($req.body
+    // yields an empty string without touching the exchange).
+    std::size_t edge_function_body_prefix_bytes = kDefaultEdgeFunctionBodyPrefixBytes;
 };
 
 struct ProxyExecutionInput {
@@ -71,13 +73,12 @@ struct ProxyExecutionInput {
     std::string_view origin_host;
     TemplateEvaluator template_evaluator;
     std::size_t max_request_body_size = 0;
-    // Body bytes already read from the exchange by the handler to feed
-    // body-phase edge functions (null when nothing was prefetched). The
-    // proxy's request-body reader drains this chain before reading the
-    // exchange, so a partially-prefetched (overflowing) body still reaches
-    // the upstream whole. Owned by the caller and kept alive across the
-    // execution.
-    mem::IoBufChain *prefetched_body = nullptr;
+    // Request-scoped prefix cache populated lazily when an edge function
+    // evaluated $req.body (null when no edge function touched $req.body). The
+    // proxy's request-body reader drains cached prefix bytes before falling
+    // through to exchange.read_body(), so the full body reaches upstream
+    // untouched. Owned by telemetry and kept alive across execution.
+    PrefetchedRequestBody *prefetched_body = nullptr;
 };
 
 struct AccessProxyAdapter {

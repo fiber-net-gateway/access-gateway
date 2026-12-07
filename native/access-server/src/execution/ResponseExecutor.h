@@ -17,6 +17,7 @@ class HttpExchange;
 namespace fiber::access_server {
 
 class AccessRequestTelemetry;
+class PrefetchedRequestBody;
 
 struct ResponseExecutorOptions {
     std::chrono::milliseconds body_timeout{60000};
@@ -29,7 +30,8 @@ public:
 
     [[nodiscard]] async::Task<Result<void>> execute(http::HttpExchange &exchange, const CompiledRoute &route,
                                                     AccessRequestTelemetry &telemetry, TemplateEvaluator evaluator = {},
-                                                    std::size_t max_request_body_size = 0) const noexcept;
+                                                    std::size_t max_request_body_size = 0,
+                                                    PrefetchedRequestBody *prefetched_body = nullptr) const noexcept;
 
 private:
     ResponseExecutorOptions options_;

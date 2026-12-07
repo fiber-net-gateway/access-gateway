@@ -157,22 +157,6 @@ bool decode_sha256(JsonDecodeContext &ctx, std::string &out) {
     return true;
 }
 
-bool decode_phase(JsonDecodeContext &ctx, EdgeFunctionPhase &out) {
-    if (!ctx.is_text()) {
-        return ctx.invalid_field("expected a phase string");
-    }
-    const std::string_view phase = ctx.current_token()->view;
-    if (phase == "request_head") {
-        out = EdgeFunctionPhase::RequestHead;
-        return true;
-    }
-    if (phase == "request_body") {
-        out = EdgeFunctionPhase::RequestBody;
-        return true;
-    }
-    return ctx.invalid_field("phase must be request_head or request_body");
-}
-
 bool decode_priority(JsonDecodeContext &ctx, std::int32_t &out) {
     std::int32_t parsed = 0;
     if (!decode_strict_int32(ctx, parsed)) {
@@ -232,7 +216,6 @@ bool decode_index_entry(JsonDecodeContext &ctx, EdgeFunctionIndexEntry &out, con
             required_field<&EdgeFunctionIndexEntry::name, "name">(name, "function is missing the name field"),
             required_field<&EdgeFunctionIndexEntry::sha256_hex, "sha256">(decode_sha256,
                                                                           "function is missing the sha256 field"),
-            optional_field<&EdgeFunctionIndexEntry::phase, "phase">(decode_phase),
             required_field<&EdgeFunctionIndexEntry::projects, "projects">(projects,
                                                                           "function is missing the projects selector"),
             optional_field<&EdgeFunctionIndexEntry::priority, "priority">(decode_priority),
@@ -314,9 +297,6 @@ DecodeResult<void> validate_replaces(const EdgeFunctionIndexConfig &config) {
         const auto target = std::ranges::find(functions, function.replaces, &EdgeFunctionIndexEntry::name);
         if (target == functions.end()) {
             return std::unexpected(invalid_field(field, "replaces target is not in the index"));
-        }
-        if (target->phase != function.phase) {
-            return config_error(AccessConfigErrorCode::Conflict, field, "replaces target runs in a different phase");
         }
         if (!target->replaces.empty()) {
             return config_error(AccessConfigErrorCode::Conflict, field, "replaces target must not replace another");

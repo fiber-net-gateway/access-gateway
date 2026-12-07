@@ -856,7 +856,7 @@ TEST(EdgeFunctionsWatcherTest, IndexUpdateStopsRemovedScriptAndReusesCompile) {
     EXPECT_TRUE(completed);
 }
 
-TEST(EdgeFunctionsWatcherTest, SameBytesInTwoPhasesCompileAndCacheSeparately) {
+TEST(EdgeFunctionsWatcherTest, BodyScriptCompilesAndSharesContentAddressedCache) {
     fiber::event::EventLoop loop;
     FakeConfigService service;
     fiber::access_server::RouteConfigStore store;
@@ -867,20 +867,18 @@ TEST(EdgeFunctionsWatcherTest, SameBytesInTwoPhasesCompileAndCacheSeparately) {
         auto readiness = watcher.subscribe_readiness();
         EXPECT_TRUE(watcher.start());
 
-        // Identical script bytes mounted twice — once per phase. The body
-        // entry must compile (phase joins the cache key) and the head entry
-        // stays usable; both programs live in the cache.
-        const std::string script = "return true;";
-        const std::string two_phases = index_json(
-                function_json("head-fn", sha256_hex(script)) + "," + "{\"name\": \"body-fn\", \"sha256\": \"" +
-                sha256_hex(script) + "\", \"phase\": \"request_body\", \"projects\": {\"include\": [\"*\"]}}");
-        service.push(fiber::access_server::kEdgeFunctionsIndexDataId, two_phases, "idx-1");
-        service.push(script_data_id("head-fn"), script);
-        service.push(script_data_id("body-fn"), script);
+        // Identical script bytes referencing $req.body mounted under two
+        // functions compile once and reuse the content-addressed cache entry.
+        const std::string script = "return length($req.body) >= 0;";
+        const std::string index =
+                index_json(function_json("fn-a", sha256_hex(script)) + "," + function_json("fn-b", sha256_hex(script)));
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId, index, "idx-1");
+        service.push(script_data_id("fn-a"), script);
+        service.push(script_data_id("fn-b"), script);
         ReadinessWatch::Snapshot snapshot;
         co_await wait_for_readiness(readiness, snapshot, true);
         EXPECT_EQ(store.pin()->edge_function_count(), 2u);
-        EXPECT_EQ(watcher.compiled_cache_size(), 2u);
+        EXPECT_EQ(watcher.compiled_cache_size(), 1u);
         EXPECT_EQ(watcher.successful_updates(), 1u);
 
         co_await watcher.shutdown();

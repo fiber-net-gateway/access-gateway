@@ -38,8 +38,6 @@ import {
 export interface WafWireIndexFunctionEntry {
   readonly name: string
   readonly sha256: string
-  /** Omitted = wire default request_head. */
-  readonly phase?: 'request_head' | 'request_body'
   readonly projects: { readonly include: readonly string[]; readonly exclude: readonly string[] }
   readonly priority: number
   /** Omitted = wire default 10000 (always run). */
@@ -52,8 +50,6 @@ export interface WafWireIndexFunctionEntry {
 export interface PreparedReleaseScript {
   readonly name: string
   readonly script: string
-  /** The index entry's phase — the validator compiles per phase. */
-  readonly phase?: 'request_head' | 'request_body'
 }
 
 /** Everything the repository needs to persist one compiled WAF release. */
@@ -199,13 +195,6 @@ function parseWireIndexFunctions(text: string): WafWireIndexFunctionEntry[] | nu
     ) {
       return null
     }
-    const phase =
-      record.phase === undefined
-        ? undefined
-        : record.phase === 'request_head' || record.phase === 'request_body'
-          ? record.phase
-          : null
-    if (phase === null) return null
     const projects = record.projects
     if (!projects || typeof projects !== 'object' || Array.isArray(projects)) return null
     const projectsRecord = projects as Record<string, unknown>
@@ -234,7 +223,6 @@ function parseWireIndexFunctions(text: string): WafWireIndexFunctionEntry[] | nu
     entries.push({
       name: record.name,
       sha256: record.sha256,
-      ...(phase !== undefined ? { phase } : {}),
       projects: { include: [...include], exclude: [...exclude] },
       priority: record.priority,
       ...(ratio !== undefined ? { ratio } : {}),
@@ -703,9 +691,6 @@ export class WafReleaseRepository {
     )
     const scripts: PreparedReleaseScript[] = []
     const scriptDigests = new Map<string, string>()
-    // The Data ID carries only the name, so the entry phase comes from the
-    // parsed index — rollback revalidates each script in its own phase.
-    const phasesByName = new Map(functions.map((entry) => [entry.name, entry.phase]))
     for (const scriptRow of scriptRows) {
       const name = scriptRow.data_id.startsWith(EDGE_FUNCTION_SCRIPT_DATA_ID_PREFIX)
         ? scriptRow.data_id.slice(EDGE_FUNCTION_SCRIPT_DATA_ID_PREFIX.length)
@@ -722,8 +707,7 @@ export class WafReleaseRepository {
       if (scriptRow.target_sha256 && digest !== scriptRow.target_sha256.toString('hex')) {
         throw invalid(`the script payload digest for "${name}" does not match the release record`)
       }
-      const phase = phasesByName.get(name)
-      scripts.push({ name, script: scriptText, ...(phase ? { phase } : {}) })
+      scripts.push({ name, script: scriptText })
       scriptDigests.set(name, digest)
     }
     if (scripts.length !== new Set(scripts.map((entry) => entry.name)).size) {
