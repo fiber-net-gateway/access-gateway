@@ -89,16 +89,17 @@ public:
         return iterator->second->subscriptions.subscribe(on_notify, ctx);
     }
 
-    void fail_subscriptions(std::string_view data_id, std::size_t count, fiber::nacos::ConfigServiceError error) {
-        failures_[make_key(data_id, fiber::access_server::kProjectRouteGroup)] = FailurePlan{
+    void fail_subscriptions(std::string_view data_id, std::size_t count, fiber::nacos::ConfigServiceError error,
+                            std::string_view group = fiber::access_server::kProjectRouteGroup) {
+        failures_[make_key(data_id, group)] = FailurePlan{
                 .remaining = count,
                 .error = std::move(error),
         };
     }
 
-    void prime(std::string_view data_id, std::string content, std::string md5 = {}) {
-        auto [iterator, inserted] = entries_.try_emplace(make_key(data_id, fiber::access_server::kProjectRouteGroup),
-                                                         std::make_unique<Entry>());
+    void prime(std::string_view data_id, std::string content, std::string md5 = {},
+               std::string_view group = fiber::access_server::kProjectRouteGroup) {
+        auto [iterator, inserted] = entries_.try_emplace(make_key(data_id, group), std::make_unique<Entry>());
         (void) inserted;
         iterator->second->subscriptions.publish(Result{
                 .kind = fiber::nacos::ResultKind::Success,
@@ -107,8 +108,9 @@ public:
         });
     }
 
-    void push(std::string_view data_id, std::string content, std::string md5 = {}) {
-        const auto iterator = entries_.find(make_key(data_id, fiber::access_server::kProjectRouteGroup));
+    void push(std::string_view data_id, std::string content, std::string md5 = {},
+              std::string_view group = fiber::access_server::kProjectRouteGroup) {
+        const auto iterator = entries_.find(make_key(data_id, group));
         ASSERT_NE(iterator, entries_.end());
         iterator->second->subscriptions.publish(Result{
                 .kind = fiber::nacos::ResultKind::Success,
@@ -117,8 +119,8 @@ public:
         });
     }
 
-    void push_not_found(std::string_view data_id) {
-        const auto iterator = entries_.find(make_key(data_id, fiber::access_server::kProjectRouteGroup));
+    void push_not_found(std::string_view data_id, std::string_view group = fiber::access_server::kProjectRouteGroup) {
+        const auto iterator = entries_.find(make_key(data_id, group));
         ASSERT_NE(iterator, entries_.end());
         iterator->second->subscriptions.publish(Result{
                 .kind = fiber::nacos::ResultKind::Success,
@@ -126,21 +128,24 @@ public:
         });
     }
 
-    void close(std::string_view data_id) {
-        const auto iterator = entries_.find(make_key(data_id, fiber::access_server::kProjectRouteGroup));
+    void close(std::string_view data_id, std::string_view group = fiber::access_server::kProjectRouteGroup) {
+        const auto iterator = entries_.find(make_key(data_id, group));
         ASSERT_NE(iterator, entries_.end());
         iterator->second->subscriptions.publish(Result{
                 .kind = fiber::nacos::ResultKind::Closed,
         });
     }
 
-    [[nodiscard]] std::size_t subscriptions(std::string_view data_id) const {
-        const auto iterator = entries_.find(make_key(data_id, fiber::access_server::kProjectRouteGroup));
+    [[nodiscard]] std::size_t subscriptions(std::string_view data_id,
+                                            std::string_view group = fiber::access_server::kProjectRouteGroup) const {
+        const auto iterator = entries_.find(make_key(data_id, group));
         return iterator == entries_.end() ? 0 : iterator->second->subscriptions.subscription_count();
     }
 
-    [[nodiscard]] std::size_t subscribe_attempts(std::string_view data_id) const {
-        const auto iterator = subscribe_attempts_.find(make_key(data_id, fiber::access_server::kProjectRouteGroup));
+    [[nodiscard]] std::size_t
+    subscribe_attempts(std::string_view data_id,
+                       std::string_view group = fiber::access_server::kProjectRouteGroup) const {
+        const auto iterator = subscribe_attempts_.find(make_key(data_id, group));
         return iterator == subscribe_attempts_.end() ? 0 : iterator->second;
     }
 
@@ -323,9 +328,9 @@ TEST(EdgeFunctionsWatcherTest, NotFoundIndexWithoutActiveSetIsQuiet) {
         auto readiness = watcher.subscribe_readiness();
         EXPECT_TRUE(watcher.start());
         EXPECT_EQ(watcher.state(), fiber::access_server::EdgeFunctionsWatcherState::Running);
-        EXPECT_EQ(service.subscriptions(fiber::access_server::kEdgeFunctionIndexDataId), 1u);
+        EXPECT_EQ(service.subscriptions(fiber::access_server::kEdgeFunctionsIndexDataId), 1u);
 
-        service.push_not_found(fiber::access_server::kEdgeFunctionIndexDataId);
+        service.push_not_found(fiber::access_server::kEdgeFunctionsIndexDataId);
         co_await yield_updates();
         EXPECT_EQ(watcher.failed_updates(), 0u);
         EXPECT_EQ(watcher.successful_updates(), 0u);
@@ -370,7 +375,7 @@ TEST(EdgeFunctionsWatcherTest, AssemblesAndPublishesVerifiedSet) {
         const std::string sha = sha256_hex(script);
         const std::string index = index_json(function_json("waf", sha));
         service.prime(script_data_id("waf"), script);
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId, index, "idx-1");
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId, index, "idx-1");
         co_await yield_updates();
 
         EXPECT_EQ(store.pin()->edge_function_count(), 1u);
@@ -409,6 +414,56 @@ TEST(EdgeFunctionsWatcherTest, AssemblesAndPublishesVerifiedSet) {
     EXPECT_TRUE(completed);
 }
 
+// The index Data ID, script Data ID prefix, and group all come from
+// EdgeFunctionsWatcherOptions (ACCESS_SERVER_EDGE_FUNCTIONS_DATA_ID /
+// ACCESS_SERVER_EDGE_FUNCTION_SCRIPT_DATA_ID_PREFIX / the route group on the
+// server side): nothing may fall back to the default constants.
+TEST(EdgeFunctionsWatcherTest, CustomDataIdAndGroupOptionsDriveSubscriptions) {
+    fiber::event::EventLoop loop;
+    FakeConfigService service;
+    fiber::access_server::RouteConfigStore store;
+    MetricsCapture metrics;
+    EvidenceCapture evidence;
+    constexpr std::string_view kCustomIndex = "ploto.unified-access.idc.edge-functions";
+    constexpr std::string_view kCustomPrefix = "ploto.unified-access.idc.edge-function.";
+    constexpr std::string_view kCustomGroup = "IDC-HOST";
+    fiber::access_server::EdgeFunctionsWatcherOptions options;
+    options.index_data_id = std::string(kCustomIndex);
+    options.script_data_id_prefix = std::string(kCustomPrefix);
+    options.group = std::string(kCustomGroup);
+    fiber::access_server::EdgeFunctionsWatcher watcher(loop, service, store, options, metrics.observer(),
+                                                       evidence.observer());
+    bool completed = false;
+
+    fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
+        auto readiness = watcher.subscribe_readiness();
+        EXPECT_TRUE(watcher.start());
+        EXPECT_EQ(service.subscriptions(kCustomIndex, kCustomGroup), 1u);
+        EXPECT_EQ(service.subscriptions(kCustomIndex, fiber::access_server::kProjectRouteGroup), 0u);
+        EXPECT_EQ(service.subscriptions(fiber::access_server::kEdgeFunctionsIndexDataId, kCustomGroup), 0u);
+
+        const std::string script(kGoodScript);
+        const std::string sha = sha256_hex(script);
+        const std::string custom_script_id = std::string(kCustomPrefix) + "waf";
+        service.prime(custom_script_id, script, {}, kCustomGroup);
+        service.push(kCustomIndex, index_json(function_json("waf", sha)), "idx-1", kCustomGroup);
+        co_await yield_updates();
+
+        EXPECT_EQ(service.subscribe_attempts(custom_script_id, kCustomGroup), 1u);
+        EXPECT_EQ(service.subscribe_attempts(script_data_id("waf")), 0u);
+        EXPECT_EQ(store.pin()->edge_function_count(), 1u);
+        EXPECT_EQ(watcher.successful_updates(), 1u);
+        EXPECT_EQ(watcher.failed_updates(), 0u);
+        expect_readiness_value(readiness.current(), true);
+
+        co_await watcher.shutdown();
+        completed = true;
+        loop.stop();
+    });
+    loop.run();
+    EXPECT_TRUE(completed);
+}
+
 TEST(EdgeFunctionsWatcherTest, AllOrNothingUntilEveryScriptVerified) {
     fiber::event::EventLoop loop;
     FakeConfigService service;
@@ -424,7 +479,7 @@ TEST(EdgeFunctionsWatcherTest, AllOrNothingUntilEveryScriptVerified) {
         const std::string script_a = "$header.a == '1'";
         const std::string script_b = "$header.b == '2'";
         service.push(
-                fiber::access_server::kEdgeFunctionIndexDataId,
+                fiber::access_server::kEdgeFunctionsIndexDataId,
                 index_json(function_json("a", sha256_hex(script_a)) + "," + function_json("b", sha256_hex(script_b))),
                 "idx-1");
         co_await yield_updates();
@@ -474,7 +529,7 @@ TEST(EdgeFunctionsWatcherTest, ShaMismatchRetainsActiveSetAndRecovers) {
 
         const std::string script(kGoodScript);
         const std::string sha = sha256_hex(script);
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId, index_json(function_json("waf", sha)), "idx-1");
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId, index_json(function_json("waf", sha)), "idx-1");
         service.push(script_data_id("waf"), script);
         ReadinessWatch::Snapshot snapshot;
         co_await wait_for_readiness(readiness, snapshot, true);
@@ -486,7 +541,7 @@ TEST(EdgeFunctionsWatcherTest, ShaMismatchRetainsActiveSetAndRecovers) {
         const std::string replacement = "$header.x_edge_token == 'other'";
         const std::string replacement_sha = sha256_hex(replacement);
         const std::string stale = "$header.x_edge_token == 'stale'";
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId, index_json(function_json("waf", replacement_sha)),
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId, index_json(function_json("waf", replacement_sha)),
                      "idx-2");
         service.push(script_data_id("waf"), stale);
         co_await yield_updates();
@@ -540,7 +595,7 @@ TEST(EdgeFunctionsWatcherTest, ScriptPublishedBeforeIndexActivatesWhenIndexArriv
         EXPECT_TRUE(watcher.start());
 
         const std::string script(kGoodScript);
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId,
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId,
                      index_json(function_json("waf", sha256_hex(script))), "idx-1");
         service.push(script_data_id("waf"), script);
         ReadinessWatch::Snapshot snapshot;
@@ -552,7 +607,7 @@ TEST(EdgeFunctionsWatcherTest, ScriptPublishedBeforeIndexActivatesWhenIndexArriv
         co_await yield_updates();
         EXPECT_EQ(store.pin(), active); // the old index still governs the active set
 
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId,
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId,
                      index_json(function_json("waf", sha256_hex(replacement))), "idx-2");
         co_await yield_updates();
         EXPECT_EQ(store.pin()->edge_function_script_bytes(), replacement.size());
@@ -586,7 +641,7 @@ TEST(EdgeFunctionsWatcherTest, CompileFailureRetainsActiveSet) {
         EXPECT_TRUE(watcher.start());
 
         const std::string script(kGoodScript);
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId,
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId,
                      index_json(function_json("waf", sha256_hex(script))), "idx-1");
         service.push(script_data_id("waf"), script);
         ReadinessWatch::Snapshot snapshot;
@@ -596,7 +651,7 @@ TEST(EdgeFunctionsWatcherTest, CompileFailureRetainsActiveSet) {
 
         // The payload matches its declared sha but never compiles.
         const std::string bad(kBadScript);
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId, index_json(function_json("bad", sha256_hex(bad))),
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId, index_json(function_json("bad", sha256_hex(bad))),
                      "idx-2");
         co_await yield_updates();
         EXPECT_EQ(watcher.script_subscription_count(), 1u); // waf stopped, bad subscribed
@@ -629,7 +684,7 @@ TEST(EdgeFunctionsWatcherTest, ScriptNotFoundRetainsActiveSet) {
         EXPECT_TRUE(watcher.start());
 
         const std::string script(kGoodScript);
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId,
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId,
                      index_json(function_json("waf", sha256_hex(script))), "idx-1");
         service.push(script_data_id("waf"), script);
         ReadinessWatch::Snapshot snapshot;
@@ -666,7 +721,7 @@ TEST(EdgeFunctionsWatcherTest, NullIndexUnmountsEverything) {
         EXPECT_TRUE(watcher.start());
 
         const std::string script(kGoodScript);
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId,
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId,
                      index_json(function_json("waf", sha256_hex(script))), "idx-1");
         service.push(script_data_id("waf"), script);
         ReadinessWatch::Snapshot snapshot;
@@ -674,7 +729,7 @@ TEST(EdgeFunctionsWatcherTest, NullIndexUnmountsEverything) {
         EXPECT_EQ(store.pin()->edge_function_count(), 1u);
 
         // JSON null (or an empty functions array) is the explicit unmount.
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId, "null", "idx-2");
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId, "null", "idx-2");
         co_await yield_updates();
         EXPECT_EQ(store.pin()->edge_function_count(), 0u);
         EXPECT_EQ(store.pin()->edge_function_script_bytes(), 0u);
@@ -714,7 +769,7 @@ TEST(EdgeFunctionsWatcherTest, EmptyIndexContentKeepsCurrentSet) {
         EXPECT_TRUE(watcher.start());
 
         const std::string script(kGoodScript);
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId,
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId,
                      index_json(function_json("waf", sha256_hex(script))), "idx-1");
         service.push(script_data_id("waf"), script);
         ReadinessWatch::Snapshot snapshot;
@@ -724,7 +779,7 @@ TEST(EdgeFunctionsWatcherTest, EmptyIndexContentKeepsCurrentSet) {
 
         // Empty content (a NotFound push maps to it) is keep-current, not an
         // unmount: the codec reserves null/[] for that.
-        service.push_not_found(fiber::access_server::kEdgeFunctionIndexDataId);
+        service.push_not_found(fiber::access_server::kEdgeFunctionsIndexDataId);
         co_await yield_updates();
         EXPECT_EQ(store.pin(), active);
         EXPECT_EQ(watcher.successful_updates(), 1u);
@@ -763,7 +818,7 @@ TEST(EdgeFunctionsWatcherTest, IndexUpdateStopsRemovedScriptAndReusesCompile) {
         const std::string script_a = "$header.a == '1'";
         const std::string script_b = "$header.b == '2'";
         service.push(
-                fiber::access_server::kEdgeFunctionIndexDataId,
+                fiber::access_server::kEdgeFunctionsIndexDataId,
                 index_json(function_json("a", sha256_hex(script_a)) + "," + function_json("b", sha256_hex(script_b))),
                 "idx-1");
         service.push(script_data_id("a"), script_a);
@@ -776,7 +831,7 @@ TEST(EdgeFunctionsWatcherTest, IndexUpdateStopsRemovedScriptAndReusesCompile) {
         // Drop function b: its subscription stops, the set reassembles with
         // one function, and a's program comes from the compile cache.
         const std::string one_function = index_json(function_json("a", sha256_hex(script_a)));
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId, one_function, "idx-2");
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId, one_function, "idx-2");
         co_await yield_updates();
         EXPECT_EQ(watcher.script_subscription_count(), 1u);
         EXPECT_EQ(service.subscribe_attempts(script_data_id("b")), 1u); // dropped, not re-subscribed
@@ -787,7 +842,7 @@ TEST(EdgeFunctionsWatcherTest, IndexUpdateStopsRemovedScriptAndReusesCompile) {
 
         // Republishing identical index bytes is a no-op: a's program comes
         // from the compile cache and no new generation is published.
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId, one_function, "idx-3");
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId, one_function, "idx-3");
         co_await yield_updates();
         EXPECT_EQ(watcher.successful_updates(), 2u);
         EXPECT_EQ(watcher.compiled_cache_size(), 2u);
@@ -819,7 +874,7 @@ TEST(EdgeFunctionsWatcherTest, SameBytesInTwoPhasesCompileAndCacheSeparately) {
         const std::string two_phases = index_json(
                 function_json("head-fn", sha256_hex(script)) + "," + "{\"name\": \"body-fn\", \"sha256\": \"" +
                 sha256_hex(script) + "\", \"phase\": \"request_body\", \"projects\": {\"include\": [\"*\"]}}");
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId, two_phases, "idx-1");
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId, two_phases, "idx-1");
         service.push(script_data_id("head-fn"), script);
         service.push(script_data_id("body-fn"), script);
         ReadinessWatch::Snapshot snapshot;
@@ -857,7 +912,7 @@ TEST(EdgeFunctionsWatcherTest, ScriptSubscriptionStartFailureIsReported) {
 
         const std::string script(kGoodScript);
         const std::string index = index_json(function_json("waf", sha256_hex(script)));
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId, index, "idx-1");
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId, index, "idx-1");
         co_await yield_updates();
         EXPECT_EQ(watcher.failed_updates(), 1u);
         expect_failure(watcher.last_failure(), "subscription", "script_subscribe_failed");
@@ -872,7 +927,7 @@ TEST(EdgeFunctionsWatcherTest, ScriptSubscriptionStartFailureIsReported) {
 
         // Republishing the index (identical bytes) re-subscribes the dropped
         // Data ID — v1 has no timer retry, the index drives re-delivery.
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId, index, "idx-2");
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId, index, "idx-2");
         co_await yield_updates();
         EXPECT_EQ(service.subscribe_attempts(script_data_id("waf")), 2u);
         EXPECT_EQ(watcher.script_subscription_count(), 1u);
@@ -904,7 +959,7 @@ TEST(EdgeFunctionsWatcherTest, InvalidIndexIsDecodeFailure) {
 
     fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
         EXPECT_TRUE(watcher.start());
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId, "{", "idx-1");
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId, "{", "idx-1");
         co_await yield_updates();
         EXPECT_EQ(watcher.failed_updates(), 1u);
         expect_failure(watcher.last_failure(), "decode", "invalid_index");
@@ -935,14 +990,14 @@ TEST(EdgeFunctionsWatcherTest, IndexClosedMarksWatcherFailedAndIgnoresLaterPushe
         EXPECT_TRUE(watcher.start());
 
         const std::string script(kGoodScript);
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId,
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId,
                      index_json(function_json("waf", sha256_hex(script))), "idx-1");
         service.push(script_data_id("waf"), script);
         ReadinessWatch::Snapshot snapshot;
         co_await wait_for_readiness(readiness, snapshot, true);
         const auto active = store.pin();
 
-        service.close(fiber::access_server::kEdgeFunctionIndexDataId);
+        service.close(fiber::access_server::kEdgeFunctionsIndexDataId);
         co_await yield_updates();
         EXPECT_EQ(watcher.state(), fiber::access_server::EdgeFunctionsWatcherState::Failed);
         EXPECT_EQ(watcher.failed_updates(), 1u);
@@ -953,7 +1008,7 @@ TEST(EdgeFunctionsWatcherTest, IndexClosedMarksWatcherFailedAndIgnoresLaterPushe
         expect_evidence(evidence, {.watcher_state = "failed"});
 
         // Pushes after the closure are ignored (state != Running).
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId, "null", "idx-2");
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId, "null", "idx-2");
         co_await yield_updates();
         EXPECT_EQ(store.pin(), active);
         EXPECT_EQ(watcher.successful_updates(), 1u);
@@ -979,7 +1034,7 @@ TEST(EdgeFunctionsWatcherTest, OversizedScriptIsRejected) {
         const std::string oversized(
                 fiber::access_server::kAccessConfigLimits.edge_functions.max_script_payload_bytes + 1U, 'x');
         const std::string sha = sha256_hex(oversized);
-        service.push(fiber::access_server::kEdgeFunctionIndexDataId, index_json(function_json("big", sha)), "idx-1");
+        service.push(fiber::access_server::kEdgeFunctionsIndexDataId, index_json(function_json("big", sha)), "idx-1");
         service.push(script_data_id("big"), oversized);
         co_await yield_updates();
         EXPECT_EQ(store.pin()->edge_function_count(), 0u);

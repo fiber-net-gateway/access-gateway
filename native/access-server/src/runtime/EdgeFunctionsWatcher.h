@@ -27,8 +27,6 @@
 
 namespace fiber::access_server {
 
-inline constexpr std::string_view kEdgeFunctionIndexDataId = "ploto.unified-access.edge-functions";
-
 enum class EdgeFunctionsWatcherState : std::uint8_t {
     Created,
     Running,
@@ -38,8 +36,16 @@ enum class EdgeFunctionsWatcherState : std::uint8_t {
 };
 
 struct EdgeFunctionsWatcherOptions {
-    std::string index_data_id = std::string(kEdgeFunctionIndexDataId);
+    // Index Data ID and script Data ID prefix: configurable via
+    // ACCESS_SERVER_EDGE_FUNCTIONS_DATA_ID / ACCESS_SERVER_EDGE_FUNCTION_SCRIPT_DATA_ID_PREFIX
+    // for deployments that namespace edge functions per cluster. The group
+    // intentionally carries no setting of its own: edge functions live in the
+    // project-route group (ACCESS_SERVER_ROUTE_GROUP, AccessConfig.h "same
+    // group as project routes"), which also keeps the file-mode document keys
+    // and this subscription on one value.
+    std::string index_data_id = std::string(kEdgeFunctionsIndexDataId);
     std::string group = std::string(kProjectRouteGroup);
+    std::string script_data_id_prefix = std::string(kEdgeFunctionDataIdPrefix);
 };
 
 struct EdgeFunctionsWatcherFailure {

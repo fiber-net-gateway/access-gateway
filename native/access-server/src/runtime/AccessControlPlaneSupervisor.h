@@ -85,6 +85,9 @@ struct AccessControlPlaneOptions {
     // Test environments subscribe the temp-cluster whitelist and use the Java
     // test decider fallback; production uses the unconditional fallback.
     bool test_mode = false;
+    // Explicit edge-function kill switch: false = the watcher never starts,
+    // no function can mount, and the activation evidence stays absent.
+    bool edge_functions_enabled = true;
 };
 
 class AccessControlPlaneSupervisor final : public common::NonCopyable, public common::NonMovable {
@@ -216,6 +219,7 @@ private:
     State state_ = State::Created;
     bool tls_enabled_ = false;
     bool test_mode_ = false;
+    bool edge_functions_enabled_ = true;
     bool cat_start_attempted_ = false;
     bool nacos_client_start_attempted_ = false;
     bool config_service_start_attempted_ = false;

@@ -107,7 +107,8 @@ AccessControlPlaneSupervisor::AccessControlPlaneSupervisor(event::EventLoop &coo
                              std::move(options.tls_certificate_watcher),
                              options.activation_endpoint.enabled ? activation_evidence_.tls_observer()
                                                                  : AccessTlsActivationEvidenceObserver{}),
-    tls_enabled_(options.tls_enabled), test_mode_(options.test_mode) {
+    tls_enabled_(options.tls_enabled), test_mode_(options.test_mode),
+    edge_functions_enabled_(options.edge_functions_enabled) {
     FIBER_ASSERT(registration_retry_initial_delay_ >= std::chrono::milliseconds::zero());
     FIBER_ASSERT(registration_retry_max_delay_ >= registration_retry_initial_delay_);
     FIBER_ASSERT(config_service_);
@@ -396,17 +397,23 @@ async::DetachedTask AccessControlPlaneSupervisor::start_nacos_on_owner() noexcep
         co_return;
     }
     tls_certificate_watcher_started_ = true;
-    auto edge_functions_started = edge_functions_watcher_.start();
-    if (!edge_functions_started) {
-        nacos_start_publisher_->publish(NacosStartStatus{
-                .error = make_access_server_runtime_io_error(AccessServerRuntimeErrorCode::StartEdgeFunctionsWatcher,
-                                                             edge_functions_started.error().io_error,
-                                                             std::move(edge_functions_started.error().message)),
-        });
-        nacos_start_tasks_.done();
-        co_return;
+    // Explicitly disabled edge functions never subscribe: no index, no
+    // scripts, no mount, and the activation evidence stays absent (the
+    // console-side view is unknown, not success). Mirrors the temp-cluster
+    // test-mode gate.
+    if (edge_functions_enabled_) {
+        auto edge_functions_started = edge_functions_watcher_.start();
+        if (!edge_functions_started) {
+            nacos_start_publisher_->publish(NacosStartStatus{
+                    .error = make_access_server_runtime_io_error(
+                            AccessServerRuntimeErrorCode::StartEdgeFunctionsWatcher,
+                            edge_functions_started.error().io_error, std::move(edge_functions_started.error().message)),
+            });
+            nacos_start_tasks_.done();
+            co_return;
+        }
+        edge_functions_watcher_started_ = true;
     }
-    edge_functions_watcher_started_ = true;
     auto watcher_started = config_watcher_.start();
     if (!watcher_started) {
         nacos_start_publisher_->publish(NacosStartStatus{

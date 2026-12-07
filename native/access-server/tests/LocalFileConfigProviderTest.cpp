@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -16,6 +17,8 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#include <openssl/sha.h>
 
 #include <fiber/async/Spawn.h>
 #include <fiber/event/EventLoop.h>
@@ -81,6 +84,20 @@ private:
     net::SocketAddress addr;
     EXPECT_TRUE(net::SocketAddress::from_sockaddr(reinterpret_cast<sockaddr *>(&storage), len, addr));
     return addr.port();
+}
+
+// Lowercase-hex sha256 of the exact script bytes the index must declare.
+[[nodiscard]] std::string sha256_hex(std::string_view content) {
+    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
+    (void) SHA256(reinterpret_cast<const unsigned char *>(content.data()), content.size(), digest.data());
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(digest.size() * 2U);
+    for (const unsigned char byte: digest) {
+        hex.push_back(kHex[byte >> 4U]);
+        hex.push_back(kHex[byte & 0xFU]);
+    }
+    return hex;
 }
 
 [[nodiscard]] std::string send_http1_request(std::uint16_t port, std::string_view host, std::string_view path) {
@@ -162,7 +179,7 @@ private:
 
 [[nodiscard]] std::expected<AccessServerConfig, AccessServerConfigError>
 make_standalone_server_config(const std::filesystem::path &config_dir, bool tls_enabled = false,
-                              std::uint64_t poll_interval_millis = 0) {
+                              std::uint64_t poll_interval_millis = 0, std::string extra_env = {}) {
     const std::uint16_t plain_port = allocate_ephemeral_port();
     std::uint16_t metrics_port = allocate_ephemeral_port();
     while (metrics_port == plain_port) {
@@ -198,7 +215,8 @@ make_standalone_server_config(const std::filesystem::path &config_dir, bool tls_
                       std::to_string(metrics_port) +
                       "\n"
                       "ACCESS_SERVER_ACCESS_LOG_DIR=\n"
-                      "ACCESS_SERVER_INITIAL_CONFIG_TIMEOUT_MILLIS=5000\n";
+                      "ACCESS_SERVER_INITIAL_CONFIG_TIMEOUT_MILLIS=5000\n" +
+                      std::move(extra_env);
     return AccessServerConfig::load_from_string(env);
 }
 
@@ -709,6 +727,101 @@ TEST(LocalFileConfigRuntimeTest, PollsDirectoryChangesAutomaticallyWhenPollInter
     workers.join();
     config_group.join();
     cat_group.join();
+}
+
+// End-to-end through the real factory and file provider: the function is a
+// request_head responder (resp.send short-circuits with 403), so whether the
+// request sees "edge-mounted" or the route's "ok-v1" observes the whole
+// mount chain — config parsing, watcher options, layout document keys, and
+// the subscription graph.
+TEST(LocalFileConfigRuntimeTest, EdgeFunctionsKillSwitchAndDataIdOverridesServeTraffic) {
+    constexpr std::string_view kScript = R"(resp.send(403, "edge-mounted");)";
+    const std::string script_sha = sha256_hex(kScript);
+    const std::string index = std::string(R"({"version":1,"functions":[{"name":"responder","sha256":")") + script_sha +
+                              R"(","projects":{"include":["*"]}}]})";
+    const std::string route =
+            R"({"version":1,"host":{"demo.local":{}},"routes":[{"path":"/","type":"RESPONSE","status":200,"body":{"type":"TEXT","content":"ok-v1"}}]})";
+
+    const auto serve = [&](const std::string &extra_env) -> std::string {
+        TempConfigDir dir;
+        dir.write_file("routes/demo.json", route);
+        dir.write_file("edge-functions.json", index);
+        dir.write_file("edge-functions/responder.js", std::string(kScript));
+
+        auto cfg = make_standalone_server_config(dir.path(), false, 0, extra_env);
+        if (!cfg) {
+            return "config-error: " + cfg.error().detail;
+        }
+
+        event::EventLoop accept_loop;
+        event::EventLoopGroup workers(1);
+        event::EventLoopGroup config_group(1);
+        event::EventLoopGroup cat_group(1);
+        auto runtime = AccessServerRuntime::create(accept_loop, config_group.at(0), cat_group.at(0), workers, *cfg);
+        if (!runtime) {
+            return "runtime-error: " + runtime.error().message;
+        }
+
+        workers.start();
+        config_group.start();
+        cat_group.start();
+
+        std::atomic<std::uint16_t> plain_port{0};
+        std::atomic<bool> started_ok{false};
+        std::atomic<bool> start_finished{false};
+
+        std::thread accept_thread([&]() {
+            async::spawn(accept_loop, [&]() -> async::DetachedTask {
+                auto started = co_await (*runtime)->start();
+                if (started) {
+                    plain_port.store(bound_port_of((*runtime)->plain_fd()), std::memory_order_release);
+                    started_ok.store(true, std::memory_order_release);
+                }
+                start_finished.store(true, std::memory_order_release);
+                co_return;
+            });
+            accept_loop.run();
+        });
+
+        std::string body;
+        while (!start_finished.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (started_ok.load(std::memory_order_acquire)) {
+            body = send_http1_request(plain_port.load(std::memory_order_acquire), "demo.local", "/");
+        } else {
+            body = "start-error";
+        }
+
+        async::spawn(accept_loop, [&]() -> async::DetachedTask {
+            co_await (*runtime)->shutdown();
+            accept_loop.stop();
+        });
+        accept_thread.join();
+
+        workers.stop();
+        config_group.stop();
+        cat_group.stop();
+        workers.join();
+        config_group.join();
+        cat_group.join();
+        return body;
+    };
+
+    // Default: the function mounts and short-circuits every request.
+    const std::string mounted = serve("");
+    EXPECT_NE(mounted.find("edge-mounted"), std::string::npos) << mounted;
+
+    // Kill switch: no subscription, no mount — the route answers.
+    const std::string disabled = serve("ACCESS_SERVER_EDGE_FUNCTIONS_ENABLED=false\n");
+    EXPECT_NE(disabled.find("ok-v1"), std::string::npos) << disabled;
+
+    // Namespaced data IDs: the layout keys and the watcher subscription both
+    // follow the configured index Data ID and script prefix.
+    const std::string custom = serve("ACCESS_SERVER_EDGE_FUNCTIONS_DATA_ID=ploto.unified-access.idc.edge-functions\n"
+                                     "ACCESS_SERVER_EDGE_FUNCTION_SCRIPT_DATA_ID_PREFIX=ploto.unified-access.idc."
+                                     "edge-function.\n");
+    EXPECT_NE(custom.find("edge-mounted"), std::string::npos) << custom;
 }
 
 } // namespace

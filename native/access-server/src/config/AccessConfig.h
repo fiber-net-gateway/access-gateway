@@ -231,11 +231,13 @@ struct EdgeFunctionIndexConfig {
     bool operator==(const EdgeFunctionIndexConfig &) const = default;
 };
 
-// Script Data ID of a function: derived from the slug name (docs
-// edge-functions-and-waf-design.md §3.1). The wire index never carries it —
-// the watcher and validator call this instead.
-[[nodiscard]] inline std::string edge_function_script_data_id(std::string_view function_name) {
-    std::string data_id(kEdgeFunctionDataIdPrefix);
+// Script Data ID of a function: the configured script Data ID prefix plus the
+// slug name (docs edge-functions-and-waf-design.md §3.1). The wire index never
+// carries a dataId field — the watcher derives it from its options (the
+// default prefix is kEdgeFunctionDataIdPrefix).
+[[nodiscard]] inline std::string edge_function_script_data_id(std::string_view data_id_prefix,
+                                                              std::string_view function_name) {
+    std::string data_id(data_id_prefix);
     data_id.append(function_name);
     return data_id;
 }

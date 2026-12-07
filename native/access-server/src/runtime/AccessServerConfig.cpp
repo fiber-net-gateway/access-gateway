@@ -39,6 +39,9 @@ constexpr std::string_view kMaxRequestBody = "ACCESS_SERVER_MAX_REQUEST_BODY_SIZ
 constexpr std::string_view kMaxResponseBody = "ACCESS_SERVER_MAX_RESPONSE_BODY_SIZE";
 constexpr std::string_view kTestMode = "ACCESS_SERVER_TEST_MODE";
 constexpr std::string_view kEdgeFunctionFailClose = "ACCESS_SERVER_EDGE_FUNCTION_FAIL_CLOSE";
+constexpr std::string_view kEdgeFunctionsEnabled = "ACCESS_SERVER_EDGE_FUNCTIONS_ENABLED";
+constexpr std::string_view kEdgeFunctionsDataId = "ACCESS_SERVER_EDGE_FUNCTIONS_DATA_ID";
+constexpr std::string_view kEdgeFunctionScriptDataIdPrefix = "ACCESS_SERVER_EDGE_FUNCTION_SCRIPT_DATA_ID_PREFIX";
 constexpr std::string_view kClientMetadataMode = "ACCESS_SERVER_CLIENT_METADATA_MODE";
 constexpr std::string_view kTrustedProxyCidrs = "ACCESS_SERVER_TRUSTED_PROXY_CIDRS";
 constexpr std::string_view kNetworkEntry = "ACCESS_SERVER_NETWORK_ENTRY";
@@ -390,7 +393,8 @@ AccessServerConfig::AccessServerConfig(
         std::optional<cat::CatClientConfig> cat_config, AccessConfigProvider config_provider, std::string config_dir,
         std::chrono::milliseconds config_poll_interval, std::optional<nacos::NacosClientConfig> nacos_config,
         AccessConfigWatcherOptions watcher_options, GrayConfigWatcherOptions gray_watcher_options,
-        TempClusterConfigWatcherOptions temp_cluster_watcher_options,
+        TempClusterConfigWatcherOptions temp_cluster_watcher_options, bool edge_functions_enabled,
+        EdgeFunctionsWatcherOptions edge_functions_watcher_options,
         TlsCertificateWatcherOptions tls_certificate_watcher_options,
         AccessServiceDiscoveryOptions service_discovery_options,
         AccessInstanceRegistrationOptions instance_registration_options,
@@ -412,6 +416,8 @@ AccessServerConfig::AccessServerConfig(
     nacos_config_(std::move(nacos_config)), watcher_options_(std::move(watcher_options)),
     gray_watcher_options_(std::move(gray_watcher_options)),
     temp_cluster_watcher_options_(std::move(temp_cluster_watcher_options)),
+    edge_functions_enabled_(edge_functions_enabled),
+    edge_functions_watcher_options_(std::move(edge_functions_watcher_options)),
     tls_certificate_watcher_options_(std::move(tls_certificate_watcher_options)),
     service_discovery_options_(std::move(service_discovery_options)),
     instance_registration_options_(std::move(instance_registration_options)),
@@ -454,6 +460,9 @@ AccessServerConfig::load_from_string(std::string_view input) {
     std::size_t max_response_body = 600U << 20U;
     bool test_mode = false;
     bool edge_function_fail_close = false;
+    bool edge_functions_enabled = true;
+    EdgeFunctionsWatcherOptions edge_functions_options;
+    bool edge_function_data_id_settings_present = false;
     ClientMetadataResolverOptions client_metadata_options;
     std::string network_entry;
     std::string access_log_directory{kDefaultAccessLogDirectory};
@@ -583,6 +592,17 @@ AccessServerConfig::load_from_string(std::string_view input) {
                 return std::unexpected(error(AccessServerConfigErrorCode::InvalidValue, entry.line, entry.key,
                                              "expected true or false"));
             }
+        } else if (entry.key == kEdgeFunctionsEnabled) {
+            if (!parse_boolean(value, edge_functions_enabled)) {
+                return std::unexpected(error(AccessServerConfigErrorCode::InvalidValue, entry.line, entry.key,
+                                             "expected true or false"));
+            }
+        } else if (entry.key == kEdgeFunctionsDataId) {
+            edge_functions_options.index_data_id = entry.value;
+            edge_function_data_id_settings_present = true;
+        } else if (entry.key == kEdgeFunctionScriptDataIdPrefix) {
+            edge_functions_options.script_data_id_prefix = entry.value;
+            edge_function_data_id_settings_present = true;
         } else if (entry.key == kClientMetadataMode) {
             if (value == "direct") {
                 client_metadata_options.mode = ClientMetadataMode::Direct;
@@ -812,11 +832,22 @@ AccessServerConfig::load_from_string(std::string_view input) {
         }
     }
 
+    // Edge functions share the project-route group (AccessConfig.h: "same
+    // group as project routes"): ACCESS_SERVER_ROUTE_GROUP moves both, and
+    // the file-mode layout derives its document keys from the same source so
+    // they always match this subscription.
+    edge_functions_options.group = watcher_options.project_route_group;
+    if (!edge_functions_enabled && edge_function_data_id_settings_present) {
+        return std::unexpected(error(AccessServerConfigErrorCode::InvalidValue, 0, kEdgeFunctionsEnabled,
+                                     "edge-function data ID settings are only valid when edge functions are "
+                                     "enabled"));
+    }
     if (watcher_options.project_list_data_id.empty() || watcher_options.project_route_data_id_prefix.empty() ||
         watcher_options.project_route_group.empty() || gray_options.data_id.empty() || gray_options.group.empty() ||
         temp_cluster_options.data_id.empty() || temp_cluster_options.group.empty() ||
-        tls_certificate_options.data_id.empty() || tls_certificate_options.group.empty() ||
-        service_discovery_options.group.empty()) {
+        edge_functions_options.index_data_id.empty() || edge_functions_options.group.empty() ||
+        edge_functions_options.script_data_id_prefix.empty() || tls_certificate_options.data_id.empty() ||
+        tls_certificate_options.group.empty() || service_discovery_options.group.empty()) {
         return std::unexpected(
                 error(AccessServerConfigErrorCode::InvalidValue, 0, {}, "Nacos data IDs and groups must be non-empty"));
     }
@@ -969,18 +1000,18 @@ AccessServerConfig::load_from_string(std::string_view input) {
     http_options.http3_enabled = http3_enabled;
     AccessHttpListenerOptions plain_http_options;
     plain_http_options.http3_enabled = false;
-    return AccessServerConfig(tls_address, std::move(http_options), plain_listen_enabled, plain_address,
-                              std::move(plain_http_options), metrics_address, std::move(activation_endpoint_options),
-                              std::chrono::milliseconds(timeout_millis), max_request_body, max_response_body, test_mode,
-                              edge_function_fail_close, std::move(client_metadata_options), std::move(network_entry),
-                              std::move(access_log_directory), std::move(upstream_tls_client_policy),
-                              std::chrono::milliseconds(upstream_connect_timeout_millis), happy_eyeballs_policy,
-                              dns_mode, std::move(dns_resolver_config_path), std::move(dns_override_nameservers),
-                              std::move(cat_config), config_provider, std::move(config_dir),
-                              std::chrono::milliseconds(config_poll_interval_millis), std::move(nacos_config),
-                              std::move(watcher_options), std::move(gray_options), std::move(temp_cluster_options),
-                              std::move(tls_certificate_options), std::move(service_discovery_options),
-                              std::move(instance_registration_options), selected_registration_listener);
+    return AccessServerConfig(
+            tls_address, std::move(http_options), plain_listen_enabled, plain_address, std::move(plain_http_options),
+            metrics_address, std::move(activation_endpoint_options), std::chrono::milliseconds(timeout_millis),
+            max_request_body, max_response_body, test_mode, edge_function_fail_close,
+            std::move(client_metadata_options), std::move(network_entry), std::move(access_log_directory),
+            std::move(upstream_tls_client_policy), std::chrono::milliseconds(upstream_connect_timeout_millis),
+            happy_eyeballs_policy, dns_mode, std::move(dns_resolver_config_path), std::move(dns_override_nameservers),
+            std::move(cat_config), config_provider, std::move(config_dir),
+            std::chrono::milliseconds(config_poll_interval_millis), std::move(nacos_config), std::move(watcher_options),
+            std::move(gray_options), std::move(temp_cluster_options), edge_functions_enabled,
+            std::move(edge_functions_options), std::move(tls_certificate_options), std::move(service_discovery_options),
+            std::move(instance_registration_options), selected_registration_listener);
 }
 
 std::expected<AccessDnsServiceOptions, AccessServerConfigError> AccessServerConfig::resolve_dns_options() const {

@@ -235,6 +235,8 @@ TEST(AccessServerConfigTest, LoadsExplicitRuntimeAndCompatibilityKeys) {
         ACCESS_SERVER_PROJECTS_DATA_ID=custom.projects
         ACCESS_SERVER_ROUTE_DATA_ID_PREFIX=custom.route.
         ACCESS_SERVER_ROUTE_GROUP=CUSTOM-ROUTE
+        ACCESS_SERVER_EDGE_FUNCTIONS_DATA_ID=custom.edge-functions
+        ACCESS_SERVER_EDGE_FUNCTION_SCRIPT_DATA_ID_PREFIX=custom.edge-function.
         ACCESS_SERVER_GRAY_DATA_ID=custom.gray
         ACCESS_SERVER_TEMP_CLUSTER_DATA_ID=custom.temp
         ACCESS_SERVER_NAMING_GROUP=CUSTOM-GROUP
@@ -273,6 +275,11 @@ TEST(AccessServerConfigTest, LoadsExplicitRuntimeAndCompatibilityKeys) {
     EXPECT_EQ(config->watcher_options().project_list_data_id, "custom.projects");
     EXPECT_EQ(config->watcher_options().project_route_data_id_prefix, "custom.route.");
     EXPECT_EQ(config->watcher_options().project_route_group, "CUSTOM-ROUTE");
+    EXPECT_TRUE(config->edge_functions_enabled());
+    EXPECT_EQ(config->edge_functions_watcher_options().index_data_id, "custom.edge-functions");
+    EXPECT_EQ(config->edge_functions_watcher_options().script_data_id_prefix, "custom.edge-function.");
+    // No group setting of its own: edge functions follow the route group.
+    EXPECT_EQ(config->edge_functions_watcher_options().group, "CUSTOM-ROUTE");
     EXPECT_EQ(config->gray_watcher_options().data_id, "custom.gray");
     EXPECT_EQ(config->gray_watcher_options().group, "CUSTOM-GROUP");
     EXPECT_EQ(config->temp_cluster_watcher_options().data_id, "custom.temp");
@@ -554,6 +561,75 @@ TEST(AccessServerConfigTest, FailCloseDefaultsToFalseAndRejectsGarbage) {
     ASSERT_FALSE(config);
     EXPECT_EQ(config.error().code, AccessServerConfigErrorCode::InvalidValue);
     EXPECT_EQ(config.error().key, "ACCESS_SERVER_EDGE_FUNCTION_FAIL_CLOSE");
+}
+
+TEST(AccessServerConfigTest, EdgeFunctionsDefaultToEnabledWithWireConstants) {
+    auto baseline = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n");
+    ASSERT_TRUE(baseline) << baseline.error().detail;
+    EXPECT_TRUE(baseline->edge_functions_enabled());
+    EXPECT_EQ(baseline->edge_functions_watcher_options().index_data_id, kEdgeFunctionsIndexDataId);
+    EXPECT_EQ(baseline->edge_functions_watcher_options().script_data_id_prefix, kEdgeFunctionDataIdPrefix);
+    EXPECT_EQ(baseline->edge_functions_watcher_options().group, kProjectRouteGroup);
+}
+
+TEST(AccessServerConfigTest, EdgeFunctionsDisabledKeepsDefaults) {
+    auto config = AccessServerConfig::load_from_string(
+            "NACOS_SERVER_ADDRESSES=127.0.0.1\nACCESS_SERVER_EDGE_FUNCTIONS_ENABLED=false\n");
+    ASSERT_TRUE(config) << config.error().detail;
+    EXPECT_FALSE(config->edge_functions_enabled());
+    // The options still carry the wire defaults: the file-mode layout keeps a
+    // stable document-key shape and only the watcher start is suppressed.
+    EXPECT_EQ(config->edge_functions_watcher_options().index_data_id, kEdgeFunctionsIndexDataId);
+    EXPECT_EQ(config->edge_functions_watcher_options().group, kProjectRouteGroup);
+}
+
+TEST(AccessServerConfigTest, EdgeFunctionsGroupFollowsRouteGroup) {
+    auto config = AccessServerConfig::load_from_string(
+            "NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+            "ACCESS_SERVER_ROUTE_DATA_ID_PREFIX=idc.route.\n"
+            "ACCESS_SERVER_ROUTE_GROUP=IDC-HOST\n"
+            "ACCESS_SERVER_EDGE_FUNCTIONS_DATA_ID=ploto.unified-access.idc.edge-functions\n"
+            "ACCESS_SERVER_EDGE_FUNCTION_SCRIPT_DATA_ID_PREFIX=ploto.unified-access.idc.edge-function.\n");
+    ASSERT_TRUE(config) << config.error().detail;
+    EXPECT_EQ(config->edge_functions_watcher_options().index_data_id, "ploto.unified-access.idc.edge-functions");
+    EXPECT_EQ(config->edge_functions_watcher_options().script_data_id_prefix,
+              "ploto.unified-access.idc.edge-function.");
+    // Same group as project routes: ACCESS_SERVER_ROUTE_GROUP moves both.
+    EXPECT_EQ(config->edge_functions_watcher_options().group, "IDC-HOST");
+}
+
+TEST(AccessServerConfigTest, RejectsEdgeFunctionsSettingsWhenDisabled) {
+    const auto expect_invalid = [](std::string_view setting) {
+        std::string input = "NACOS_SERVER_ADDRESSES=127.0.0.1\nACCESS_SERVER_EDGE_FUNCTIONS_ENABLED=false\n";
+        input.append(setting);
+        auto config = AccessServerConfig::load_from_string(input);
+        ASSERT_FALSE(config) << setting;
+        EXPECT_EQ(config.error().code, AccessServerConfigErrorCode::InvalidValue);
+        EXPECT_EQ(config.error().key, "ACCESS_SERVER_EDGE_FUNCTIONS_ENABLED");
+        EXPECT_NE(config.error().detail.find("only valid when edge functions are enabled"), std::string::npos);
+    };
+    expect_invalid("ACCESS_SERVER_EDGE_FUNCTIONS_DATA_ID=custom.edge-functions\n");
+    expect_invalid("ACCESS_SERVER_EDGE_FUNCTION_SCRIPT_DATA_ID_PREFIX=custom.edge-function.\n");
+}
+
+TEST(AccessServerConfigTest, RejectsInvalidEdgeFunctionsSettings) {
+    auto not_boolean = AccessServerConfig::load_from_string(
+            "NACOS_SERVER_ADDRESSES=127.0.0.1\nACCESS_SERVER_EDGE_FUNCTIONS_ENABLED=yes\n");
+    ASSERT_FALSE(not_boolean);
+    EXPECT_EQ(not_boolean.error().code, AccessServerConfigErrorCode::InvalidValue);
+    EXPECT_EQ(not_boolean.error().key, "ACCESS_SERVER_EDGE_FUNCTIONS_ENABLED");
+
+    auto empty_data_id = AccessServerConfig::load_from_string(
+            "NACOS_SERVER_ADDRESSES=127.0.0.1\nACCESS_SERVER_EDGE_FUNCTIONS_DATA_ID=\n");
+    ASSERT_FALSE(empty_data_id);
+    EXPECT_EQ(empty_data_id.error().code, AccessServerConfigErrorCode::InvalidValue);
+    EXPECT_EQ(empty_data_id.error().detail, "Nacos data IDs and groups must be non-empty");
+
+    auto empty_prefix = AccessServerConfig::load_from_string(
+            "NACOS_SERVER_ADDRESSES=127.0.0.1\nACCESS_SERVER_EDGE_FUNCTION_SCRIPT_DATA_ID_PREFIX=\n");
+    ASSERT_FALSE(empty_prefix);
+    EXPECT_EQ(empty_prefix.error().code, AccessServerConfigErrorCode::InvalidValue);
+    EXPECT_EQ(empty_prefix.error().detail, "Nacos data IDs and groups must be non-empty");
 }
 
 TEST(AccessServerConfigTest, RejectsAccessLogDirectoryWithEmbeddedNul) {

@@ -391,7 +391,7 @@ struct TestModeProbeResult {
     std::vector<std::string> events;
 };
 
-TestModeProbeResult run_supervisor_probe(bool test_mode) {
+TestModeProbeResult run_supervisor_probe(bool test_mode, bool edge_functions_enabled = true) {
     TestModeProbeResult result;
     LifecycleEvents events;
     FakeResourceLifecycle cat{.events = &events, .name = "cat"};
@@ -420,6 +420,7 @@ TestModeProbeResult run_supervisor_probe(bool test_mode) {
     // snapshot, matching the success rollout case this probe mirrors.
     options.tls_enabled = false;
     options.test_mode = test_mode;
+    options.edge_functions_enabled = edge_functions_enabled;
 
     {
         AccessControlPlaneSupervisor supervisor(coordinator_loop, nacos_group.at(0), cat_group.at(0), http_workers,
@@ -558,6 +559,22 @@ TEST(AccessControlPlaneSupervisorTest, GatesTempClusterWatcherAndFallbackPolicyO
 }
 
 class AccessControlPlaneSupervisorFailureTest : public testing::TestWithParam<FailureCase> {};
+
+TEST(AccessControlPlaneSupervisorTest, GatesEdgeFunctionsWatcherOnEnabledFlag) {
+    // Default-on keeps the index subscription (FakeConfigService logs
+    // <data_id>.start on subscribe; the probe sets the index Data ID to
+    // "edge").
+    const TestModeProbeResult enabled = run_supervisor_probe(false, true);
+    ASSERT_TRUE(enabled.started);
+    EXPECT_TRUE(contains_event(enabled.events, "edge.start"));
+
+    // Explicitly disabled: the index and script subscriptions never start
+    // and startup readiness is unaffected — it never waited on edge
+    // functions anyway.
+    const TestModeProbeResult disabled = run_supervisor_probe(false, false);
+    ASSERT_TRUE(disabled.started);
+    EXPECT_FALSE(contains_event(disabled.events, "edge.start"));
+}
 
 TEST(AccessControlPlaneSupervisorTest, KeepsResourceLifecycleAsSmallNonPolymorphicValue) {
     EXPECT_TRUE(std::is_trivially_copyable_v<AccessControlResourceLifecycle>);

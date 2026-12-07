@@ -223,7 +223,7 @@ void EdgeFunctionsWatcher::reconcile_scripts(const EdgeFunctionIndexConfig &inde
         entry->sha256_hex = function.sha256_hex;
         ScriptEntry *entry_ptr = entry.get();
         scripts_[function.name] = std::move(entry);
-        const std::string data_id = edge_function_script_data_id(function.name);
+        const std::string data_id = edge_function_script_data_id(options_.script_data_id_prefix, function.name);
         auto subscribed =
                 entry_ptr->subscription.subscribe(*config_service_, data_id, options_.group, &script_notify, entry_ptr);
         if (!subscribed) {

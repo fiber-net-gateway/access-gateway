@@ -10,6 +10,7 @@
 #include "AccessInstanceRegistration.h"
 #include "AccessRuntimeCoordinator.h"
 #include "AccessServiceDiscovery.h"
+#include "EdgeFunctionsWatcher.h"
 #include "GrayConfigWatcher.h"
 #include "TempClusterConfigWatcher.h"
 #include "TlsCertificateWatcher.h"
@@ -86,6 +87,11 @@ public:
         return default_max_response_body_size_;
     }
     [[nodiscard]] bool test_mode() const noexcept { return test_mode_; }
+    // Explicit edge-function kill switch: false = the index and script
+    // subscriptions never start, no function can mount, and the activation
+    // evidence stays absent (unknown on the console side). The data-ID
+    // settings below are only valid when this is true.
+    [[nodiscard]] bool edge_functions_enabled() const noexcept { return edge_functions_enabled_; }
     // Strict edge-function posture (design §6): true = a mounted function that
     // errors before writing a response rejects the request (503) instead of
     // failing open into routing. Default false — a broken filter must not
@@ -117,6 +123,9 @@ public:
     [[nodiscard]] bool has_nacos_config() const noexcept { return nacos_config_.has_value(); }
     [[nodiscard]] const nacos::NacosClientConfig &nacos_config() const noexcept { return *nacos_config_; }
     [[nodiscard]] const AccessConfigWatcherOptions &watcher_options() const noexcept { return watcher_options_; }
+    [[nodiscard]] const EdgeFunctionsWatcherOptions &edge_functions_watcher_options() const noexcept {
+        return edge_functions_watcher_options_;
+    }
     [[nodiscard]] const GrayConfigWatcherOptions &gray_watcher_options() const noexcept {
         return gray_watcher_options_;
     }
@@ -150,7 +159,8 @@ private:
                        std::string config_dir, std::chrono::milliseconds config_poll_interval,
                        std::optional<nacos::NacosClientConfig> nacos_config, AccessConfigWatcherOptions watcher_options,
                        GrayConfigWatcherOptions gray_watcher_options,
-                       TempClusterConfigWatcherOptions temp_cluster_watcher_options,
+                       TempClusterConfigWatcherOptions temp_cluster_watcher_options, bool edge_functions_enabled,
+                       EdgeFunctionsWatcherOptions edge_functions_watcher_options,
                        TlsCertificateWatcherOptions tls_certificate_watcher_options,
                        AccessServiceDiscoveryOptions service_discovery_options,
                        AccessInstanceRegistrationOptions instance_registration_options,
@@ -185,6 +195,8 @@ private:
     AccessConfigWatcherOptions watcher_options_;
     GrayConfigWatcherOptions gray_watcher_options_;
     TempClusterConfigWatcherOptions temp_cluster_watcher_options_;
+    bool edge_functions_enabled_ = true;
+    EdgeFunctionsWatcherOptions edge_functions_watcher_options_;
     TlsCertificateWatcherOptions tls_certificate_watcher_options_;
     AccessServiceDiscoveryOptions service_discovery_options_;
     AccessInstanceRegistrationOptions instance_registration_options_;
