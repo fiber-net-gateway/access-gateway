@@ -183,9 +183,6 @@ async::Task<common::IoResult<std::vector<net::IpAddress>>> AccessDnsService::res
     }
 
     dns::AddressResolveResult result;
-    if (!result.init()) {
-        co_return std::unexpected(common::IoErr::NoMem);
-    }
     auto resolved = co_await resolver->resolve_host(host, result);
     if (!resolved) {
         co_return std::unexpected(resolved.error());

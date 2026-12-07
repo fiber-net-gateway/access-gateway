@@ -10,7 +10,7 @@ HTTP, JSON/script, Nacos, CAT, and Prometheus modules are consumed from the pinn
 historical application import revision.
 
 The current reusable Fiber dependency is pinned at
-`f7f04ea121d0aebe5a17c0e566646a6c8dd15627` (upstream `master`, fetched 2026-11-30). The pinned
+`676fe1f41440fadded2df5be6503d8c25de6f9da` (upstream `master`, fetched 2026-12-07). The pinned
 revision carries one repository-owned compatibility patch — the glibc 2.17 regex-cache
 `thread_local` destructor removal (`native/patches/0001`, see `native/patches/README.md`); the
 historical TLS dynamic-credential lifetime defect
@@ -19,6 +19,38 @@ briefly patched against `f832d5458d3bfca1cefa45a4c7a6cb1cd0662f23`, is fixed ups
 The repository-owned regression
 `ProxyExecutorTest.StreamsChunkedUpstreamWhoseFramingArrivesSeparatelyFromPayload` still guards
 the HTTP/1 chunked split-framing fix from the application side.
+The reviewed update range from the previous pin is
+`f7f04ea121d0aebe5a17c0e566646a6c8dd15627..676fe1f41440fadded2df5be6503d8c25de6f9da` (fifty-one
+non-merge commits, fast-forward, fetched 2026-12-07). Its behavioral core is three clusters.
+HTTP/2 inbound compliance (PR #57, `90ae8aa7`/`1ee05e5c`): HPACK decode callbacks return an explicit
+`DecodeStatus` instead of side-channel `IoErr` flags, inbound connection errors funnel through one
+`InboundResult` action (continue / GOAWAY with code / immediate close), stream-level header
+semantic rejection is deferred to header-block completion so the HPACK dynamic table stays
+synchronized across rejected blocks and CONTINUATION frames (RFC 9113 §4.3), indexed-header
+validation flags are precomputed into the HPACK tables, and Huffman literal decode no longer
+double-scans. QUIC robustness, distilled from the quic-interop-runner matrix (PR #58): the client
+handshake PTO stays armed against silent servers with a raised probe budget (backoff capped
+exponential), an anti-deadlock PTO arms on an empty Handshake space, and client ACK-only Initial
+datagrams are padded to the RFC 9000 §14.1 minimum; in-flight bytes are released when
+packet-number spaces are discarded and requeued PTO frames keep their packet numbers;
+unconfirmed 1-RTT packets are dropped after authentication (RFC 9001 §5.7) so a lost Finished can
+still retransmit; PING stays the only datagram-breaking PTO probe frame; a consumed MTU-probe
+`MessageTooLarge` no longer escalates to a connection close; UDP GSO falls back to individual
+datagrams on `EIO`, and dual-stack datagrams to v4-mapped peers send `IP_PKTINFO`/`IP_TOS` keyed
+by the effective transmission family, restoring ECN and explicit source addresses.
+`QuicUdpEndpoint` keeps `EndpointOptions`/`ServerAdmissionOptions` but loses the legacy `Options`
+aggregate, the per-endpoint I/O batch and wakeup budget fields (now static constants), and
+server-side `preferred_address` advertisement (client-side parsing remains). `e65dd91a` turns
+`AddressResolveResult`/`EndpointResolveResult` into plain value types with inline storage (sixteen
+records, 256-byte canonical name), deleting `init()`/`release()`/`valid()` and the resolver
+result-option knobs; access-server adapted exactly one site — `AccessDnsService::resolve` drops
+the removed `AddressResolveResult::init()` allocation gate. The qlog machinery (`QuicQlog*`,
+`Http3ServerOptions::qlog`) exists only under `FIBER_ENABLE_QLOG` and the quic-interop-runner
+binaries only under `FIBER_BUILD_QUIC_INTEROP` (both off in this build), and the additive TLS
+surfaces — `TlsClientParam::cipher_suites` preference, NSS keylog callbacks on both param types,
+HTTP/3 keylog forwarding — default to inert; access-server sets none of them, so online listeners
+keep their TLS behavior. `native/patches/0001` still applies unchanged and stays bound to the new
+pin.
 The reviewed update range from the previous pin is
 `913c898beac1db28464d8fcb992b349c3cc08374..f7f04ea121d0aebe5a17c0e566646a6c8dd15627` (three
 non-merge commits, fast-forward). It lands two HTTP shutdown/timeout fixes and unified header size
