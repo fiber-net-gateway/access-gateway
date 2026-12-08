@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "host": {
+    "model-gateway.example.com": {
+      "https": "S_NOT_MUST",
+      "net": "S_CUSTOM"
+    }
+  },
+  "routes": [
+    {
+      "path": "/*",
+      "type": "PROXY",
+      "timeout": "300s",
+      "flush": true,
+      "gzip": true,
+      "proxy_headers": {
+        "Host": "${strings.split(strings.toLower($header.host), ':')[0]}",
+        "Accept-Encoding": ""
+      },
+      "addresses": ["http://192.0.2.20:30180"]
+    }
+  ]
+}

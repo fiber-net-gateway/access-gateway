@@ -1,0 +1,9 @@
+{
+  "name": "example",
+  "nacosUrl": "http://nacos.example.com:8848/nacos",
+  "namespace": "public",
+  "group": "IDC-HOST",
+  "projectsDataId": "ploto.unified-access.idc.node.example.projects",
+  "routeDataIdPrefix": "ploto.unified-access.idc.node.example.route.",
+  "projects": ["internal-entry", "llm-api", "mcp-api", "model-gateway", "admin-console"]
+}

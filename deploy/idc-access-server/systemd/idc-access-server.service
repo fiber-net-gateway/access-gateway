@@ -1,0 +1,23 @@
+[Unit]
+Description=Access Gateway IDC data plane (idc-access-server, access-server-boss supervised)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust to the service user of the target host.
+User=access-gateway
+Group=access-gateway
+EnvironmentFile=/opt/access-gateway/idc-access-server.env
+ExecStart=/opt/access-gateway/access-server-boss --socket=/opt/access-gateway/idc-boss.sock --server=/opt/access-gateway/idc-access-server --config=/opt/access-gateway/idc-access-server.env
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=655350
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+KillMode=mixed
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

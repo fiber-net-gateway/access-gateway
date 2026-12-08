@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "host": {
+    "entry.example.com": {
+      "https": "S_NOT_MUST",
+      "net": "S_CUSTOM"
+    },
+    "entry-p1.example.com": {
+      "https": "S_NOT_MUST",
+      "net": "S_CUSTOM"
+    },
+    "entry-p2.example.com": {
+      "https": "S_NOT_MUST",
+      "net": "S_CUSTOM"
+    },
+    "entry-stg.example.com": {
+      "https": "S_NOT_MUST",
+      "net": "S_CUSTOM"
+    },
+    "entry-pre.example.com": {
+      "https": "S_NOT_MUST",
+      "net": "S_CUSTOM"
+    }
+  },
+  "routes": [
+    {
+      "path": "/*",
+      "type": "PROXY",
+      "timeout": "300s",
+      "flush": true,
+      "gzip": true,
+      "proxy_headers": {
+        "Host": "${strings.split(strings.toLower($header.host), ':')[0]}",
+        "Accept-Encoding": ""
+      },
+      "service": "edge-gateway",
+      "cluster": "default"
+    }
+  ]
+}

@@ -317,6 +317,14 @@ Response 直出路由同样不输出（与 Java ServiceExchange 一致）。网�
 （无时间保留）。access 行与诊断日志共用一条 DropNewest 队列（64 MiB 字节预算），满时丢弃
 新到的行并计数，绝不阻塞请求 worker。
 
+### 机房内形态：`idc-access-server`
+
+CMake 目标 `fiber_app_idc_access_server`（产物 `native/build/apps/idc-access-server`）复用同一套 runtime、
+日志和访问日志，只提供明文 HTTP/1.1 监听：`ACCESS_SERVER_TLS_ENABLED=true` 或关闭明文监听时启动直接失败。
+Data ID 与 group 仍由 env 配置，典型部署是 IDC 通道（`ACCESS_SERVER_ROUTE_GROUP=IDC-HOST`）加每节点一份的项目列表。
+不经 Console 部署时使用 [`deploy/idc-access-server/`](../../deploy/idc-access-server/README.md)
+里的 env 模板、systemd unit 和 `publish.py`。
+
 ### 同步测试环境 Nacos 配置
 
 `scripts/sync_test_nacos.py` 按 access-server 的实际订阅图导出项目列表、列表引用的
