@@ -524,7 +524,10 @@ service: report-service/stable
     <tr>
       <td><code>flush</code></td>
       <td>PROXY</td>
-      <td><code>true</code> reduces local buffering and adds <code>X-Accel-Buffering: no</code></td>
+      <td>
+        <code>true</code> enables low-latency bidirectional body flush; upstream
+        <code>X-Accel-Buffering: no/yes</code> overrides response buffering and passes through
+      </td>
     </tr>
     <tr>
       <td><code>allows</code></td>
@@ -832,9 +835,36 @@ timeout: 20s
 </h3>
 <p>
   Use <code>flush: true</code> for SSE, streaming JSON, and other low-latency chunked responses. It
-  reduces local body aggregation and adds <code>X-Accel-Buffering: no</code>. It does not disable
-  buffering in a CDN, Ingress, browser, or protocol stack outside access-server; validate the
-  complete path separately.
+  reduces local body aggregation in both directions and adds <code>X-Accel-Buffering: no</code> when
+  the response does not already carry <code>X-Accel-Buffering</code>. It does not disable buffering
+  in a CDN, Ingress, browser, or protocol stack outside access-server; validate the complete path
+  separately.
+</p>
+<p>
+  An upstream service can override the route&#39;s response-side buffering per response with the
+  <code>X-Accel-Buffering</code> response header (case-insensitive, matching Nginx):
+</p>
+<ul>
+  <li>
+    <code>X-Accel-Buffering: no</code>: disables response-body aggregation and flushes each upstream
+    chunk immediately, even when the route has <code>flush</code> unset or <code>false</code>.
+  </li>
+  <li>
+    <code>X-Accel-Buffering: yes</code>: restores default response-body aggregation even when the
+    route sets <code>flush: true</code>, without overwriting the header to <code>no</code>.
+  </li>
+  <li>
+    Absent or unrecognized values: fall back to the route&#39;s <code>flush</code> setting; when
+    multiple <code>X-Accel-Buffering</code> headers appear, the last valid value wins.
+  </li>
+  <li>
+    <code>X-Accel-Buffering</code> is passed through to downstream rather than stripped so outer
+    proxies such as Nginx can honor it as well.
+  </li>
+</ul>
+<p>
+  Request-body forwarding is governed solely by the route&#39;s <code>flush</code> setting because
+  it runs before the upstream response header arrives.
 </p>
 <h3 id="8-5-websocket">
   8.5 WebSocket<a

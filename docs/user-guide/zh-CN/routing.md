@@ -211,7 +211,7 @@ matcher 的结构优先级。
 | `max_client_body_size` | RESPONSE/PROXY        | Route 请求体限制；缺失或数值 0 使用 server 默认值                                                                      |
 | `max_proxy_body_size`  | PROXY                 | 非零时覆盖 upstream response body 限制                                                                                 |
 | `websocket_timeout`    | PROXY                 | 大于 0 时允许 WebSocket tunnel，并作为隧道读写 timeout                                                                 |
-| `flush`                | PROXY                 | `true` 双向开启低延迟 body flush（请求与响应），并写 `X-Accel-Buffering: no`                                           |
+| `flush`                | PROXY                 | `true` 双向开启低延迟 body flush（请求与响应）；上游响应 `X-Accel-Buffering: no/yes` 可按响应覆盖响应侧行为并透传      |
 | `allows`               | 全部                  | CIDR allow/deny sequence；`!` 前缀表示 deny                                                                            |
 | `upstream_tls`         | PROXY                 | native-only 不可变出站 TLS transport profile                                                                           |
 
@@ -404,14 +404,22 @@ Native Validator 必须禁止发布。Console 的 rnacos readback 也不等于�
 
 ### 8.4 Flush 和流式传输
 
-`flush: true` 用于 SSE、流式 JSON 和其他低延迟分块响应。它减少 access-server 本地响应 body 聚合，并
-添加 `X-Accel-Buffering: no`。它不会自动关闭客户端和 access-server 之外的 CDN、Ingress、浏览器或
-协议栈缓冲；端到端仍需单独配置和验证。
+`flush: true` 用于 SSE、流式 JSON 和其他低延迟分块响应。它减少 access-server 本地响应 body 聚合，并在
+响应中未已有 `X-Accel-Buffering` 时添加 `X-Accel-Buffering: no`。它不会自动关闭客户端和 access-server
+之外的 CDN、Ingress、浏览器或协议栈缓冲；端到端仍需单独配置和验证。
 
-同一个开关也作用于请求方向：默认模式下 access-server 会把小的请求 body 读片段聚合到约 48 KiB 再发往
-upstream（少量更大的写），`flush: true` 则在每次读到请求 body 片段后立即分帧转发，适配客户端慢速
-持续上传的场景。注意粒度是"每次读取"——一次读取内已随连接缓冲到达的多个分块仍可能合并转发，该行为与
-聚合模式无关。
+上游服务端可以通过响应头 `X-Accel-Buffering` 按单次响应覆盖路由的响应侧缓冲行为（大小写不敏感，与
+Nginx 语义一致）：
+
+- `X-Accel-Buffering: no`：即使路由未开启 `flush`，该响应也立即关闭本地响应 body 聚合并实时 flush。
+- `X-Accel-Buffering: yes`：即使路由配置了 `flush: true`，该响应也恢复默认响应 body 聚合，不会覆写为 `no`。
+- 缺失或其他无法识别的值：回退到路由的 `flush` 配置；存在多个同名响应头时以最后一个有效值为准。
+- `X-Accel-Buffering` 响应头会原样透传给下游（不屏蔽），以便前置 Nginx 等代理联动。
+
+同一个 `flush` 开关也作用于请求方向：默认模式下 access-server 会把小的请求 body 读片段聚合到约 48 KiB
+再发往 upstream（少量更大的写），`flush: true` 则在每次读到请求 body 片段后立即分帧转发，适配客户端慢速
+持续上传的场景。请求方向在收到上游响应头之前已完成转发，因此不受上游 `X-Accel-Buffering` 影响。注意粒度
+是"每次读取"——一次读取内已随连接缓冲到达的多个分块仍可能合并转发，该行为与聚合模式无关。
 
 ### 8.5 WebSocket
 

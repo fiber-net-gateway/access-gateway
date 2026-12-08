@@ -504,8 +504,8 @@ service: report-service/stable
       <td><code>flush</code></td>
       <td>PROXY</td>
       <td>
-        <code>true</code> 双向开启低延迟 body flush（请求与响应），并写
-        <code>X-Accel-Buffering: no</code>
+        <code>true</code> 双向开启低延迟 body flush（请求与响应）；上游响应
+        <code>X-Accel-Buffering: no/yes</code> 可按响应覆盖响应侧行为并透传
       </td>
     </tr>
     <tr>
@@ -800,15 +800,39 @@ timeout: 20s
 </h3>
 <p>
   <code>flush: true</code> 用于 SSE、流式 JSON 和其他低延迟分块响应。它减少 access-server 本地响应
-  body 聚合，并 添加 <code>X-Accel-Buffering: no</code>。它不会自动关闭客户端和 access-server 之外的
-  CDN、Ingress、浏览器或 协议栈缓冲；端到端仍需单独配置和验证。
+  body 聚合，并在 响应中未已有 <code>X-Accel-Buffering</code> 时添加
+  <code>X-Accel-Buffering: no</code>。它不会自动关闭客户端和 access-server 之外的
+  CDN、Ingress、浏览器或协议栈缓冲；端到端仍需单独配置和验证。
 </p>
 <p>
-  同一个开关也作用于请求方向：默认模式下 access-server 会把小的请求 body 读片段聚合到约 48 KiB
-  再发往 upstream（少量更大的写），<code>flush: true</code> 则在每次读到请求 body
-  片段后立即分帧转发，适配客户端慢速
-  持续上传的场景。注意粒度是&quot;每次读取&quot;——一次读取内已随连接缓冲到达的多个分块仍可能合并转发，该行为与
-  聚合模式无关。
+  上游服务端可以通过响应头
+  <code>X-Accel-Buffering</code> 按单次响应覆盖路由的响应侧缓冲行为（大小写不敏感，与 Nginx
+  语义一致）：
+</p>
+<ul>
+  <li>
+    <code>X-Accel-Buffering: no</code>：即使路由未开启 <code>flush</code>，该响应也立即关闭本地响应
+    body 聚合并实时 flush。
+  </li>
+  <li>
+    <code>X-Accel-Buffering: yes</code>：即使路由配置了
+    <code>flush: true</code>，该响应也恢复默认响应 body 聚合，不会覆写为 <code>no</code>。
+  </li>
+  <li>
+    缺失或其他无法识别的值：回退到路由的
+    <code>flush</code> 配置；存在多个同名响应头时以最后一个有效值为准。
+  </li>
+  <li>
+    <code>X-Accel-Buffering</code> 响应头会原样透传给下游（不屏蔽），以便前置 Nginx 等代理联动。
+  </li>
+</ul>
+<p>
+  同一个 <code>flush</code> 开关也作用于请求方向：默认模式下 access-server 会把小的请求 body
+  读片段聚合到约 48 KiB 再发往 upstream（少量更大的写），<code>flush: true</code> 则在每次读到请求
+  body 片段后立即分帧转发，适配客户端慢速
+  持续上传的场景。请求方向在收到上游响应头之前已完成转发，因此不受上游
+  <code>X-Accel-Buffering</code> 影响。注意粒度
+  是&quot;每次读取&quot;——一次读取内已随连接缓冲到达的多个分块仍可能合并转发，该行为与聚合模式无关。
 </p>
 <h3 id="8-5-websocket">
   8.5 WebSocket<a

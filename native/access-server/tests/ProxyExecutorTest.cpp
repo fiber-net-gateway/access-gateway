@@ -2258,6 +2258,163 @@ TEST(ProxyExecutorTest, FlushControlsCrossReadResponseBodyAggregation) {
     group.join();
 }
 
+TEST(ProxyExecutorTest, UpstreamAccelBufferingOverridesRouteFlushAndPassesThrough) {
+    fiber::event::EventLoopGroup group(1);
+    fiber::http::StealableHttp1ConnectionPoolSet pool(group);
+    ASSERT_TRUE(pool.init());
+    group.start();
+
+    constexpr std::string_view first_chunk = "first-accel-chunk";
+    constexpr std::string_view second_chunk = "second-accel-chunk";
+    UpstreamState upstream_state{
+            .response =
+                    {
+                            .body_chunks = {std::string(first_chunk), std::string(second_chunk)},
+                            .body_initial_delay = 50ms,
+                            .body_chunk_delay = 500ms,
+                            .chunked = true,
+                    },
+    };
+    std::promise<std::uint16_t> port_promise;
+    std::promise<TestHttpServer> server_promise;
+    auto port_future = port_promise.get_future();
+    auto server_future = server_promise.get_future();
+    fiber::async::spawn(group.at(0),
+                        [&]() { return start_server(&group.at(0), &upstream_state, &port_promise, &server_promise); });
+
+    TestHttpServer server = server_future.get();
+    ASSERT_NE(server.server, nullptr);
+    const std::uint16_t port = port_future.get();
+    ASSERT_NE(port, 0);
+
+    struct Case {
+        const char *name;
+        bool route_flush;
+        std::vector<std::pair<std::string, std::string>> upstream_headers;
+        bool expect_flush;
+        std::vector<std::string> expect_downstream_lines;
+        std::size_t expect_header_count;
+    };
+    const std::vector<Case> cases = {
+            {
+                    .name = "upstream_no_overrides_route_false",
+                    .route_flush = false,
+                    .upstream_headers = {{"X-Accel-Buffering", "no"}},
+                    .expect_flush = true,
+                    .expect_downstream_lines = {"X-Accel-Buffering: no\r\n"},
+                    .expect_header_count = 1U,
+            },
+            {
+                    .name = "upstream_uppercase_NO_overrides_route_false",
+                    .route_flush = false,
+                    .upstream_headers = {{"X-Accel-Buffering", "NO"}},
+                    .expect_flush = true,
+                    .expect_downstream_lines = {"X-Accel-Buffering: NO\r\n"},
+                    .expect_header_count = 1U,
+            },
+            {
+                    .name = "upstream_yes_overrides_route_true",
+                    .route_flush = true,
+                    .upstream_headers = {{"X-Accel-Buffering", "yes"}},
+                    .expect_flush = false,
+                    .expect_downstream_lines = {"X-Accel-Buffering: yes\r\n"},
+                    .expect_header_count = 1U,
+            },
+            {
+                    .name = "upstream_uppercase_YES_overrides_route_true",
+                    .route_flush = true,
+                    .upstream_headers = {{"X-Accel-Buffering", "YES"}},
+                    .expect_flush = false,
+                    .expect_downstream_lines = {"X-Accel-Buffering: YES\r\n"},
+                    .expect_header_count = 1U,
+            },
+            {
+                    .name = "upstream_invalid_falls_back_to_route_true_and_passes_through",
+                    .route_flush = true,
+                    .upstream_headers = {{"X-Accel-Buffering", "invalid"}},
+                    .expect_flush = true,
+                    .expect_downstream_lines = {"X-Accel-Buffering: invalid\r\n"},
+                    .expect_header_count = 1U,
+            },
+            {
+                    .name = "upstream_invalid_falls_back_to_route_false_and_passes_through",
+                    .route_flush = false,
+                    .upstream_headers = {{"X-Accel-Buffering", "invalid"}},
+                    .expect_flush = false,
+                    .expect_downstream_lines = {"X-Accel-Buffering: invalid\r\n"},
+                    .expect_header_count = 1U,
+            },
+            {
+                    .name = "multiple_headers_last_valid_yes_wins",
+                    .route_flush = false,
+                    .upstream_headers = {{"X-Accel-Buffering", "no"}, {"X-Accel-Buffering", "yes"}},
+                    .expect_flush = false,
+                    .expect_downstream_lines = {"X-Accel-Buffering: no\r\n", "X-Accel-Buffering: yes\r\n"},
+                    .expect_header_count = 2U,
+            },
+            {
+                    .name = "multiple_headers_last_valid_no_wins_over_trailing_invalid",
+                    .route_flush = false,
+                    .upstream_headers = {{"X-Accel-Buffering", "yes"},
+                                         {"X-Accel-Buffering", "no"},
+                                         {"X-Accel-Buffering", "bogus"}},
+                    .expect_flush = true,
+                    .expect_downstream_lines = {"X-Accel-Buffering: yes\r\n", "X-Accel-Buffering: no\r\n",
+                                                "X-Accel-Buffering: bogus\r\n"},
+                    .expect_header_count = 3U,
+            },
+    };
+
+    fiber::access_server::ProxyExecutor executor(pool);
+    for (const Case &test_case: cases) {
+        SCOPED_TRACE(test_case.name);
+        upstream_state.response.headers = test_case.upstream_headers;
+        fiber::access_server::RouteConfigStore store;
+        auto published = store.apply("orders", proxy_response_project_config(port, 64, test_case.route_flush));
+        ASSERT_TRUE(published) << published.error().message;
+
+        std::string output;
+        std::promise<void> first_chunk_sent_promise;
+        std::promise<void> output_observed_promise;
+        std::promise<void> request_promise;
+        auto first_chunk_sent = first_chunk_sent_promise.get_future();
+        auto output_observed = output_observed_promise.get_future();
+        auto request_done = request_promise.get_future();
+        upstream_state.response.first_body_chunk_sent = &first_chunk_sent_promise;
+        std::string request = "GET /proxy HTTP/1.1\r\n"
+                              "Host: api.example.com\r\n"
+                              "Connection: close\r\n\r\n";
+        fiber::async::spawn(group.at(0), [&]() {
+            return run_downstream(&group.at(0), &store, executor.adapter(), std::move(request), &output,
+                                  &request_promise, nullptr, false, nullptr, {}, {}, false, first_chunk,
+                                  &output_observed_promise);
+        });
+
+        ASSERT_EQ(first_chunk_sent.wait_for(2s), std::future_status::ready);
+        if (test_case.expect_flush) {
+            EXPECT_EQ(output_observed.wait_for(300ms), std::future_status::ready);
+        } else {
+            EXPECT_EQ(output_observed.wait_for(100ms), std::future_status::timeout);
+        }
+        ASSERT_EQ(request_done.wait_for(2s), std::future_status::ready);
+        upstream_state.response.first_body_chunk_sent = nullptr;
+        EXPECT_EQ(output_observed.wait_for(0ms), std::future_status::ready);
+        EXPECT_NE(output.find(first_chunk), std::string::npos);
+        EXPECT_NE(output.find(second_chunk), std::string::npos);
+        EXPECT_EQ(count_header(output, "X-Accel-Buffering:"), test_case.expect_header_count) << output;
+        for (const std::string &expected_line: test_case.expect_downstream_lines) {
+            EXPECT_NE(output.find(expected_line), std::string::npos) << output;
+        }
+    }
+
+    std::promise<void> shutdown_promise;
+    auto shutdown_future = shutdown_promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() { return shutdown(&pool, &server, &shutdown_promise); });
+    ASSERT_EQ(shutdown_future.wait_for(2s), std::future_status::ready);
+    group.stop();
+    group.join();
+}
+
 // Raw HTTP/1 upstream for request-direction pacing tests: it accumulates the
 // raw request bytes as they arrive, signals head_received once the request
 // head is drained and first_body_byte the moment any byte lands after the

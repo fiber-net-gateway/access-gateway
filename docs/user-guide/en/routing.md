@@ -224,7 +224,7 @@ matcher's structural priority.
 | `max_client_body_size` | RESPONSE/PROXY        | Request limit; missing or numeric 0 uses the server default                                                                                  |
 | `max_proxy_body_size`  | PROXY                 | Non-zero value overrides the upstream-response limit                                                                                         |
 | `websocket_timeout`    | PROXY                 | Positive value enables WebSocket tunneling and sets tunnel I/O timeout                                                                       |
-| `flush`                | PROXY                 | `true` reduces local buffering and adds `X-Accel-Buffering: no`                                                                              |
+| `flush`                | PROXY                 | `true` enables low-latency bidirectional body flush; upstream `X-Accel-Buffering: no/yes` overrides response buffering and passes through    |
 | `allows`               | All                   | CIDR allow/deny sequence; `!` prefixes deny entries                                                                                          |
 | `upstream_tls`         | PROXY                 | Native-only immutable outbound TLS transport profile                                                                                         |
 
@@ -431,8 +431,24 @@ duplicate non-idempotent submissions.
 ### 8.4 Flush and streaming
 
 Use `flush: true` for SSE, streaming JSON, and other low-latency chunked responses. It reduces local body
-aggregation and adds `X-Accel-Buffering: no`. It does not disable buffering in a CDN, Ingress, browser, or
-protocol stack outside access-server; validate the complete path separately.
+aggregation in both directions and adds `X-Accel-Buffering: no` when the response does not already carry
+`X-Accel-Buffering`. It does not disable buffering in a CDN, Ingress, browser, or protocol stack outside
+access-server; validate the complete path separately.
+
+An upstream service can override the route's response-side buffering per response with the
+`X-Accel-Buffering` response header (case-insensitive, matching Nginx):
+
+- `X-Accel-Buffering: no`: disables response-body aggregation and flushes each upstream chunk immediately,
+  even when the route has `flush` unset or `false`.
+- `X-Accel-Buffering: yes`: restores default response-body aggregation even when the route sets
+  `flush: true`, without overwriting the header to `no`.
+- Absent or unrecognized values: fall back to the route's `flush` setting; when multiple
+  `X-Accel-Buffering` headers appear, the last valid value wins.
+- `X-Accel-Buffering` is passed through to downstream rather than stripped so outer proxies such as Nginx
+  can honor it as well.
+
+Request-body forwarding is governed solely by the route's `flush` setting because it runs before the
+upstream response header arrives.
 
 ### 8.5 WebSocket
 

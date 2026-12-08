@@ -13,6 +13,7 @@
 #include <fiber/http/HttpBodyPipe.h>
 #include <fiber/http/HttpBodySpec.h>
 #include <fiber/http/HttpExchange.h>
+#include <fiber/http/HttpHeaderHash.h>
 #include <fiber/http/HttpHeaders.h>
 #include <fiber/http/HttpProxyCore.h>
 #include <fiber/http/HttpResponseWriter.h>
@@ -37,6 +38,9 @@ namespace {
 constexpr std::string_view kTraceCluster = "HI-TRACE-CLUSTER";
 constexpr std::string_view kB3TraceIdHeader = "X-B3-TraceId";
 constexpr std::string_view kRealIpHeader = "X-Real-IP";
+constexpr std::string_view kAccelBufferingHeader = "X-Accel-Buffering";
+constexpr std::string_view kAccelBufferingHeaderLowcase = "x-accel-buffering";
+constexpr std::uint64_t kAccelBufferingHeaderHash = http::http_header_name_hash(kAccelBufferingHeaderLowcase);
 constexpr std::size_t kMaxJavaAttempts = 4;
 
 enum class ProxyFailurePhase : std::uint8_t {
@@ -642,11 +646,45 @@ bool parse_content_length(std::string_view value, std::size_t &output) noexcept 
     return true;
 }
 
+std::optional<bool> parse_accel_buffering_flush_override(const http::HttpHeaders &headers) noexcept {
+    if (!headers.contains(kAccelBufferingHeaderLowcase, kAccelBufferingHeaderHash)) {
+        return std::nullopt;
+    }
+    // Iterate in wire order (begin..end) rather than bucket order so repeated
+    // headers deterministically apply last-valid-wins, matching Nginx.
+    std::optional<bool> flush_override;
+    for (const http::HttpHeaders::HeaderField &field: headers) {
+        if (field.name_hash != kAccelBufferingHeaderHash || field.lowcase_view() != kAccelBufferingHeaderLowcase) {
+            continue;
+        }
+        std::string_view value = field.value_view();
+        while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+            value.remove_prefix(1);
+        }
+        while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
+            value.remove_suffix(1);
+        }
+        if (http::http_header_name_equals_ci(value, "no")) {
+            flush_override = true;
+        } else if (http::http_header_name_equals_ci(value, "yes")) {
+            flush_override = false;
+        }
+    }
+    return flush_override;
+}
+
+bool resolve_response_flush(const CompiledProxyRoute &proxy, const http::Http1ResponseHead &upstream_head) noexcept {
+    if (const std::optional<bool> flush_override = parse_accel_buffering_flush_override(upstream_head.headers)) {
+        return *flush_override;
+    }
+    return proxy.flush.value_or(false);
+}
+
 bool build_downstream_headers(http::HttpExchange &downstream, const CompiledProxyRoute &proxy,
                               const ProxyUpstreamEndpoint &endpoint, const http::Http1ResponseHead &upstream_head,
                               std::span<const EvaluatedHeader> custom_headers,
                               const http::proxy_core::WebSocketHandshake &websocket_handshake, bool websocket_response,
-                              const ClientMetadata &client_metadata, http::HttpHeaders &output) {
+                              bool response_flush, const ClientMetadata &client_metadata, http::HttpHeaders &output) {
     for (const http::HttpHeaders::HeaderField &field: upstream_head.headers) {
         if (field.name_len == 0 || is_java_filtered_response_header(field.name_view()) ||
             proxy.response_headers.contains(field.lowcase_view(), field.name_hash)) {
@@ -697,7 +735,9 @@ bool build_downstream_headers(http::HttpExchange &downstream, const CompiledProx
         if (!content_length.empty() && !output.set("Content-Length", content_length)) {
             return false;
         }
-        if (proxy.flush.value_or(false) && !output.set("X-Accel-Buffering", "no")) {
+        if (response_flush && !output.contains(kAccelBufferingHeaderLowcase, kAccelBufferingHeaderHash) &&
+            !output.set_view(kAccelBufferingHeader, "no", kAccelBufferingHeaderLowcase.data(),
+                             kAccelBufferingHeaderHash)) {
             return false;
         }
     }
@@ -1230,10 +1270,11 @@ async::Task<Result<void>> UpstreamAttempt::run() noexcept {
         }
     }
 
+    const bool response_flush = resolve_response_flush(proxy_, *upstream_head);
     http::HttpHeaders &response_headers = telemetry_.response_headers();
     if (!build_downstream_headers(exchange_, proxy_, endpoint_, *upstream_head, *custom_headers,
-                                  request_plan_.websocket_handshake(), websocket_response, telemetry_.client_metadata(),
-                                  response_headers) ||
+                                  request_plan_.websocket_handshake(), websocket_response, response_flush,
+                                  telemetry_.client_metadata(), response_headers) ||
         !telemetry_.finalize_response_headers()) {
         (void) upstream.abort(common::IoErr::NoMem);
         telemetry_.record_proxy_failure(AccessProxyFailurePhase::BuildResponseHeaders);
@@ -1345,9 +1386,8 @@ async::Task<Result<void>> UpstreamAttempt::run() noexcept {
     ResponseBodyStatsScope response_body_stats(provider_, body_reader, telemetry_, endpoint_);
     const http::HttpBodyPipeOptions pipe_options{
             .buffer_size = options_.response_body_chunk_size,
-            .low_water = proxy_.flush.value_or(false)
-                                 ? http::kUnbufferedBodyPipeLowWater
-                                 : std::min(options_.response_body_chunk_size, http::kDefaultBodyPipeLowWater),
+            .low_water = response_flush ? http::kUnbufferedBodyPipeLowWater
+                                        : std::min(options_.response_body_chunk_size, http::kDefaultBodyPipeLowWater),
             .read_timeout = body_read_idle_timeout(proxy_.timeout_millis, options_.body_read_idle_floor),
             .write_timeout = options_.downstream_write_timeout,
     };
