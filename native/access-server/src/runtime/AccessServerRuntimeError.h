@@ -33,6 +33,8 @@ enum class AccessServerRuntimeErrorCode : std::uint8_t {
     InitialConfigTimeout,
     InitialTlsCertificateUnavailable,
     InitialTlsCertificateTimeout,
+    InitialEdgeFunctionsUnavailable,
+    InitialEdgeFunctionsTimeout,
     Bind,
     BindMetrics,
     ResolveBoundListener,

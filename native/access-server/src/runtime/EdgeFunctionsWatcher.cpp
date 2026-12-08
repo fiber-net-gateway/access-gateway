@@ -92,7 +92,7 @@ async::Task<void> EdgeFunctionsWatcher::shutdown() noexcept {
     if (state_ == EdgeFunctionsWatcherState::Running) {
         state_ = EdgeFunctionsWatcherState::Stopping;
     }
-    readiness_publisher_->publish(false);
+    publish_readiness_failed("shutdown", "stopped", "edge-function watcher stopped");
     index_subscription_.stop();
     for (auto &[data_id, entry]: scripts_) {
         (void) data_id;
@@ -116,9 +116,9 @@ void EdgeFunctionsWatcher::index_notify(void *context,
                     .message = "edge-function index subscription closed before shutdown",
             });
             owner.state_ = EdgeFunctionsWatcherState::Failed;
-            owner.readiness_publisher_->publish(false);
             ++owner.failed_updates_;
             owner.report_failure("subscription", "index_closed", "edge-function index subscription closed");
+            owner.publish_readiness_failed("subscription", "index_closed", "edge-function index subscription closed");
             owner.emit_event(AccessConfigMetricEvent::EdgeFunctionIndexSubscriptionFailed);
             owner.publish_evidence();
         }
@@ -140,9 +140,9 @@ void EdgeFunctionsWatcher::script_notify(void *context,
         // Per-script closure without shutdown: the set stays incomplete; the
         // active snapshot (if any) is retained and readiness drops.
         if (owner.state_ == EdgeFunctionsWatcherState::Running) {
-            owner.readiness_publisher_->publish(false);
             ++owner.failed_updates_;
             owner.report_failure("subscription", "script_closed", entry.name);
+            owner.publish_readiness_failed("subscription", "script_closed", entry.name);
             owner.emit_event(AccessConfigMetricEvent::EdgeFunctionScriptSubscriptionFailed);
             owner.publish_evidence();
         }
@@ -168,7 +168,9 @@ void EdgeFunctionsWatcher::apply_index(const nacos::ConfigData &data) {
     auto parsed = parse_edge_function_index_config(content);
     if (!parsed) {
         ++failed_updates_;
-        report_failure("decode", "invalid_index", parsed.error().message);
+        const std::string detail = parsed.error().message;
+        report_failure("decode", "invalid_index", detail);
+        publish_readiness_failed("decode", "invalid_index", detail);
         emit_event(AccessConfigMetricEvent::EdgeFunctionIndexDecodeFailed);
         publish_evidence();
         return;
@@ -177,8 +179,15 @@ void EdgeFunctionsWatcher::apply_index(const nacos::ConfigData &data) {
         // Empty content (including a NotFound push) is keep-current per the
         // codec contract. Operators unmount by publishing JSON null or an
         // empty functions array, which lands in the parsed-but-empty branch
-        // of try_assemble().
+        // of try_assemble(). On initial startup before any set is active, a
+        // NotFound or empty index means there are no edge functions to load,
+        // so initial synchronization completes immediately without marking an
+        // index candidate as accepted.
         candidate_status_ = previous_status;
+        if (!initial_synchronized_) {
+            initial_synchronized_ = true;
+            publish_readiness_ready();
+        }
         publish_evidence();
         return;
     }
@@ -234,6 +243,7 @@ void EdgeFunctionsWatcher::reconcile_scripts(const EdgeFunctionIndexConfig &inde
             scripts_.erase(function.name);
             ++failed_updates_;
             report_failure("subscription", "script_subscribe_failed", data_id);
+            publish_readiness_failed("subscription", "script_subscribe_failed", data_id);
             emit_event(AccessConfigMetricEvent::EdgeFunctionScriptSubscriptionFailed);
             publish_evidence();
         }
@@ -246,7 +256,7 @@ void EdgeFunctionsWatcher::apply_script(ScriptEntry &entry, const nacos::ConfigD
         entry.verified_content.reset();
         ++failed_updates_;
         report_failure("script", "script_missing", entry.name);
-        readiness_publisher_->publish(false);
+        publish_readiness_failed("script", "script_missing", entry.name);
         emit_event(AccessConfigMetricEvent::EdgeFunctionScriptRejected);
         publish_evidence();
         return;
@@ -256,7 +266,7 @@ void EdgeFunctionsWatcher::apply_script(ScriptEntry &entry, const nacos::ConfigD
         entry.verified_content.reset();
         ++failed_updates_;
         report_failure("script", "script_too_large", entry.name);
-        readiness_publisher_->publish(false);
+        publish_readiness_failed("script", "script_too_large", entry.name);
         emit_event(AccessConfigMetricEvent::EdgeFunctionScriptRejected);
         publish_evidence();
         return;
@@ -267,7 +277,7 @@ void EdgeFunctionsWatcher::apply_script(ScriptEntry &entry, const nacos::ConfigD
         entry.unverified_content = std::string(content);
         ++failed_updates_;
         report_failure("script", "sha256_mismatch", entry.name);
-        readiness_publisher_->publish(false);
+        publish_readiness_failed("script", "sha256_mismatch", entry.name);
         emit_event(AccessConfigMetricEvent::EdgeFunctionScriptRejected);
         publish_evidence();
         return;
@@ -286,7 +296,8 @@ bool EdgeFunctionsWatcher::try_assemble() {
             last_failure_.reset();
             emit_event(AccessConfigMetricEvent::EdgeFunctionSetRemoved);
         }
-        readiness_publisher_->publish(true);
+        initial_synchronized_ = true;
+        publish_readiness_ready();
         candidate_status_ = AccessActivationCandidateStatus::Accepted;
         publish_evidence();
         return true;
@@ -299,7 +310,8 @@ bool EdgeFunctionsWatcher::try_assemble() {
         // covers the replay that assembled during reconcile_scripts' own
         // subscribe() calls); republication is a no-op, like same-md5
         // project routes.
-        readiness_publisher_->publish(true);
+        initial_synchronized_ = true;
+        publish_readiness_ready();
         candidate_status_ = AccessActivationCandidateStatus::Accepted;
         publish_evidence();
         return false;
@@ -324,7 +336,7 @@ bool EdgeFunctionsWatcher::try_assemble() {
         if (!program) {
             ++failed_updates_;
             report_failure("compile", "script_compile_failed", function.name);
-            readiness_publisher_->publish(false);
+            publish_readiness_failed("compile", "script_compile_failed", function.name);
             emit_event(AccessConfigMetricEvent::EdgeFunctionCompileFailed);
             publish_evidence();
             return false;
@@ -335,7 +347,7 @@ bool EdgeFunctionsWatcher::try_assemble() {
     if (total_script_bytes > kAccessConfigLimits.edge_functions.max_total_script_bytes) {
         ++failed_updates_;
         report_failure("compile", "total_script_bytes_exceeded", "combined script payload exceeds the limit");
-        readiness_publisher_->publish(false);
+        publish_readiness_failed("compile", "total_script_bytes_exceeded", "combined script payload exceeds the limit");
         emit_event(AccessConfigMetricEvent::EdgeFunctionCompileFailed);
         publish_evidence();
         return false;
@@ -345,7 +357,8 @@ bool EdgeFunctionsWatcher::try_assemble() {
     mark_active(desired_index_->functions.size(), total_script_bytes);
     ++successful_updates_;
     last_failure_.reset();
-    readiness_publisher_->publish(true);
+    initial_synchronized_ = true;
+    publish_readiness_ready();
     candidate_status_ = AccessActivationCandidateStatus::Accepted;
     emit_event(AccessConfigMetricEvent::EdgeFunctionSetPublished);
     publish_evidence();
@@ -403,6 +416,22 @@ void EdgeFunctionsWatcher::report_failure(std::string_view stage, std::string_vi
                                                std::chrono::system_clock::now().time_since_epoch())
                                                .count(),
     };
+}
+
+void EdgeFunctionsWatcher::publish_readiness_ready() noexcept {
+    readiness_publisher_->publish(EdgeFunctionsReadiness{
+            .state = EdgeFunctionsReadinessState::Ready,
+    });
+}
+
+void EdgeFunctionsWatcher::publish_readiness_failed(std::string_view stage, std::string_view code,
+                                                    std::string_view detail) {
+    readiness_publisher_->publish(EdgeFunctionsReadiness{
+            .state = EdgeFunctionsReadinessState::Failed,
+            .stage = std::string(stage),
+            .code = std::string(code),
+            .detail = std::string(detail),
+    });
 }
 
 void EdgeFunctionsWatcher::emit_event(AccessConfigMetricEvent event) noexcept {

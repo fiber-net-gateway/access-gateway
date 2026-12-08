@@ -279,9 +279,11 @@ bool AccessControlPlaneSupervisor::upgrade_ready() noexcept {
     const auto gray = gray_watcher_.subscribe_readiness().current();
     const auto temp = temp_cluster_watcher_.subscribe_readiness().current();
     const auto tls = tls_certificate_watcher_.subscribe_readiness().current();
+    const auto edge = edge_functions_watcher_.subscribe_readiness().current();
     return routes.value && routes.value->state == AccessConfigReadinessState::Ready && gray.value && *gray.value &&
            (!test_mode_ || (temp.value && *temp.value)) &&
-           (!tls_enabled_ || (tls.value && *tls.value == TlsCertificateReadiness::Ready));
+           (!tls_enabled_ || (tls.value && *tls.value == TlsCertificateReadiness::Ready)) &&
+           (!edge_functions_enabled_ || (edge.value && edge.value->state == EdgeFunctionsReadinessState::Ready));
 }
 
 void AccessControlPlaneSupervisor::trigger_config_reload() noexcept {
@@ -658,6 +660,62 @@ AccessControlPlaneSupervisor::wait_for_tls_certificate(std::chrono::steady_clock
     co_return ready;
 }
 
+async::Task<std::expected<void, AccessServerRuntimeError>>
+AccessControlPlaneSupervisor::wait_for_edge_functions(std::chrono::steady_clock::time_point deadline) noexcept {
+    if (!edge_functions_enabled_) {
+        co_return std::expected<void, AccessServerRuntimeError>{};
+    }
+
+    auto edge_readiness = edge_functions_watcher_.subscribe_readiness();
+    auto edge_snapshot = edge_readiness.current();
+    const auto maximum_deadline = std::chrono::steady_clock::time_point::max();
+    while (!edge_snapshot.value || edge_snapshot.value->state == EdgeFunctionsReadinessState::Awaiting) {
+        if (deadline == maximum_deadline) {
+            edge_snapshot = co_await edge_readiness.next(edge_snapshot.version);
+            continue;
+        }
+        const auto now = event::EventLoop::current().now();
+        const auto remaining = deadline > now ? deadline - now : std::chrono::steady_clock::duration::zero();
+        auto next = co_await async::timeout_for(
+                [&edge_readiness, version = edge_snapshot.version]() { return edge_readiness.next(version); },
+                remaining);
+        if (!next) {
+            co_return std::unexpected(make_access_server_runtime_io_error(
+                    AccessServerRuntimeErrorCode::InitialEdgeFunctionsTimeout, common::IoErr::TimedOut,
+                    "initial edge-function synchronization timed out"));
+        }
+        edge_snapshot = std::move(*next);
+    }
+    if (edge_snapshot.value->state != EdgeFunctionsReadinessState::Ready) {
+        std::string message = "initial edge-function synchronization failed";
+        if (!edge_snapshot.value->stage.empty() || !edge_snapshot.value->code.empty() ||
+            !edge_snapshot.value->detail.empty()) {
+            message.append(" (");
+            if (!edge_snapshot.value->stage.empty()) {
+                message.append(edge_snapshot.value->stage);
+            }
+            if (!edge_snapshot.value->code.empty()) {
+                if (!edge_snapshot.value->stage.empty()) {
+                    message.push_back('/');
+                }
+                message.append(edge_snapshot.value->code);
+            }
+            if (!edge_snapshot.value->detail.empty()) {
+                if (!edge_snapshot.value->stage.empty() || !edge_snapshot.value->code.empty()) {
+                    message.append(": ");
+                }
+                message.append(edge_snapshot.value->detail);
+            }
+            message.push_back(')');
+        }
+        const common::IoErr io_error =
+                edge_snapshot.value->stage == "subscription" ? common::IoErr::Canceled : common::IoErr::Invalid;
+        co_return std::unexpected(make_access_server_runtime_io_error(
+                AccessServerRuntimeErrorCode::InitialEdgeFunctionsUnavailable, io_error, std::move(message)));
+    }
+    co_return std::expected<void, AccessServerRuntimeError>{};
+}
+
 async::Task<std::expected<AccessControlPlaneReady, AccessServerRuntimeError>>
 AccessControlPlaneSupervisor::start() noexcept {
     FIBER_ASSERT(coordinator_loop_->in_loop());
@@ -702,6 +760,10 @@ AccessControlPlaneSupervisor::start() noexcept {
     auto config_ready = co_await wait_for_access_config(initial_config_deadline);
     if (!config_ready) {
         co_return std::unexpected(std::move(config_ready.error()));
+    }
+    auto edge_functions_ready = co_await wait_for_edge_functions(initial_config_deadline);
+    if (!edge_functions_ready) {
+        co_return std::unexpected(std::move(edge_functions_ready.error()));
     }
     state_ = State::Running;
     co_return std::move(*tls_ready);

@@ -824,5 +824,63 @@ TEST(LocalFileConfigRuntimeTest, EdgeFunctionsKillSwitchAndDataIdOverridesServeT
     EXPECT_NE(custom.find("edge-mounted"), std::string::npos) << custom;
 }
 
+TEST(LocalFileConfigRuntimeTest, InitialEdgeFunctionValidationFailureAbortsStartupBeforeBindingPort) {
+    constexpr std::string_view kExpectedScript = R"(resp.send(403, "edge-mounted");)";
+    const std::string index = std::string(R"({"version":1,"functions":[{"name":"responder","sha256":")") +
+                              sha256_hex(kExpectedScript) + R"(","projects":{"include":["*"]}}]})";
+    const std::string route =
+            R"({"version":1,"host":{"demo.local":{}},"routes":[{"path":"/","type":"RESPONSE","status":200,"body":{"type":"TEXT","content":"ok-v1"}}]})";
+
+    TempConfigDir dir;
+    dir.write_file("routes/demo.json", route);
+    dir.write_file("edge-functions.json", index);
+    dir.write_file("edge-functions/responder.js", R"(resp.send(403, "tampered");)");
+
+    auto cfg = make_standalone_server_config(dir.path(), false, 0);
+    ASSERT_TRUE(cfg.has_value());
+
+    event::EventLoop accept_loop;
+    event::EventLoopGroup workers(1);
+    event::EventLoopGroup config_group(1);
+    event::EventLoopGroup cat_group(1);
+    auto runtime = AccessServerRuntime::create(accept_loop, config_group.at(0), cat_group.at(0), workers, *cfg);
+    ASSERT_TRUE(runtime.has_value());
+
+    workers.start();
+    config_group.start();
+    cat_group.start();
+
+    std::optional<AccessServerRuntimeErrorCode> error_code;
+    std::string error_message;
+    int plain_fd_after_start = -1;
+    bool completed = false;
+    async::spawn(accept_loop, [&]() -> async::DetachedTask {
+        auto started = co_await (*runtime)->start();
+        EXPECT_FALSE(started.has_value());
+        if (!started) {
+            error_code = started.error().code;
+            error_message = started.error().message;
+        }
+        plain_fd_after_start = (*runtime)->plain_fd();
+        co_await (*runtime)->shutdown();
+        completed = true;
+        accept_loop.stop();
+    });
+    accept_loop.run();
+
+    workers.stop();
+    config_group.stop();
+    cat_group.stop();
+    workers.join();
+    config_group.join();
+    cat_group.join();
+
+    EXPECT_TRUE(completed);
+    ASSERT_TRUE(error_code.has_value());
+    EXPECT_EQ(*error_code, AccessServerRuntimeErrorCode::InitialEdgeFunctionsUnavailable);
+    EXPECT_NE(error_message.find("sha256_mismatch"), std::string::npos) << error_message;
+    EXPECT_LT(plain_fd_after_start, 0);
+}
+
 } // namespace
 } // namespace fiber::access_server

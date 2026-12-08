@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -12,13 +15,16 @@
 #include <utility>
 #include <vector>
 
+#include <fiber/async/Sleep.h>
 #include <fiber/async/Spawn.h>
+#include <fiber/async/Watch.h>
 #include <fiber/async/Yield.h>
 #include <fiber/event/EventLoop.h>
 #include <fiber/event/EventLoopGroup.h>
 #include <fiber/nacos/ConfigService.h>
 #include <fiber/nacos/NamingService.h>
 #include <fiber/nacos/Subscription.h>
+#include <openssl/sha.h>
 
 #include "NacosSnapshotTestBuilder.h"
 #include "runtime/AccessControlPlaneSupervisor.h"
@@ -83,14 +89,55 @@ enum class ProjectListReplay : std::uint8_t {
     Closed,
 };
 
+std::string sha256_hex(std::string_view content) {
+    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
+    (void) SHA256(reinterpret_cast<const unsigned char *>(content.data()), content.size(), digest.data());
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(digest.size() * 2U);
+    for (const unsigned char byte: digest) {
+        hex.push_back(kHex[byte >> 4U]);
+        hex.push_back(kHex[byte & 0x0FU]);
+    }
+    return hex;
+}
+
 class FakeConfigService final : public fiber::nacos::ConfigService {
 public:
     FakeConfigService(LifecycleEvents &events, bool fail_start, std::string failed_subscription,
-                      ProjectListReplay project_list_replay, bool tls_closed_replay) :
+                      ProjectListReplay project_list_replay, bool tls_closed_replay, bool replay_empty_edge = true) :
         events_(&events), fail_start_(fail_start), failed_subscription_(std::move(failed_subscription)),
-        project_list_replay_(project_list_replay), tls_closed_replay_(tls_closed_replay) {
+        project_list_replay_(project_list_replay), tls_closed_replay_(tls_closed_replay),
+        replay_empty_edge_(replay_empty_edge) {
         status_publisher_ = status_.acquire_publisher();
         FIBER_ASSERT(status_publisher_);
+        subscribed_publisher_ = subscribed_count_.acquire_publisher();
+        FIBER_ASSERT(subscribed_publisher_);
+    }
+
+    // Must be called on the nacos loop that owns the subscriptions.
+    bool push(std::string_view data_id, fiber::nacos::SubscriptionResult<fiber::nacos::ConfigData> result) {
+        SubscriptionNode *node = nullptr;
+        {
+            std::lock_guard guard(subscriptions_mutex_);
+            const auto it = active_subscriptions_.find(std::string(data_id));
+            if (it == active_subscriptions_.end() || it->second->closed) {
+                return false;
+            }
+            node = it->second;
+        }
+        node->on_notify(node->context, result);
+        return true;
+    }
+
+    [[nodiscard]] bool has_subscription(std::string_view data_id) const {
+        std::lock_guard guard(subscriptions_mutex_);
+        const auto it = active_subscriptions_.find(std::string(data_id));
+        return it != active_subscriptions_.end() && !it->second->closed;
+    }
+
+    [[nodiscard]] fiber::async::Watch<std::size_t>::Subscriber subscribe_count() {
+        return subscribed_count_.subscribe();
     }
 
     fiber::common::IoResult<void> start() noexcept override {
@@ -173,12 +220,26 @@ public:
         }
 
         auto *node = new SubscriptionNode{
+                .service = this,
                 .events = events_,
+                .data_id = std::string(data_id),
                 .stop_event = std::string(data_id) + ".stop",
+                .on_notify = on_notify,
+                .context = context,
         };
+        {
+            std::lock_guard guard(subscriptions_mutex_);
+            active_subscriptions_[node->data_id] = node;
+            subscribed_publisher_->publish(++total_subscriptions_);
+        }
         if (data_id == "tls" && tls_closed_replay_) {
             on_notify(context, fiber::nacos::SubscriptionResult<fiber::nacos::ConfigData>{
                                        .kind = fiber::nacos::ResultKind::Closed,
+                               });
+        } else if (data_id == "edge" && replay_empty_edge_) {
+            on_notify(context, fiber::nacos::SubscriptionResult<fiber::nacos::ConfigData>{
+                                       .kind = fiber::nacos::ResultKind::Success,
+                                       .data = fiber::tests::make_config_data(fiber::nacos::ConfigState::NotFound),
                                });
         } else if (data_id == "projects") {
             if (project_list_replay_ == ProjectListReplay::Closed) {
@@ -212,13 +273,24 @@ public:
 
 private:
     struct SubscriptionNode {
+        FakeConfigService *service = nullptr;
         LifecycleEvents *events = nullptr;
+        std::string data_id;
         std::string stop_event;
+        fiber::nacos::Subscription<fiber::nacos::ConfigData>::NotifyCallback on_notify = nullptr;
+        void *context = nullptr;
         bool closed = false;
     };
 
     static void close_subscription(void *context) noexcept {
         std::unique_ptr<SubscriptionNode> node(static_cast<SubscriptionNode *>(context));
+        if (node->service) {
+            std::lock_guard guard(node->service->subscriptions_mutex_);
+            const auto it = node->service->active_subscriptions_.find(node->data_id);
+            if (it != node->service->active_subscriptions_.end() && it->second == node.get()) {
+                node->service->active_subscriptions_.erase(it);
+            }
+        }
         node->closed = true;
         node->events->add(std::move(node->stop_event));
     }
@@ -232,6 +304,12 @@ private:
     std::string failed_subscription_;
     ProjectListReplay project_list_replay_ = ProjectListReplay::Valid;
     bool tls_closed_replay_ = false;
+    bool replay_empty_edge_ = true;
+    mutable std::mutex subscriptions_mutex_;
+    std::map<std::string, SubscriptionNode *> active_subscriptions_;
+    std::size_t total_subscriptions_ = 0;
+    fiber::async::Watch<std::size_t> subscribed_count_{0};
+    std::optional<fiber::async::Watch<std::size_t>::Publisher> subscribed_publisher_;
     fiber::async::Watch<fiber::nacos::ConfigServiceStatus> status_{fiber::nacos::ConfigServiceStatus{}};
     std::optional<fiber::async::Watch<fiber::nacos::ConfigServiceStatus>::Publisher> status_publisher_;
 };
@@ -569,11 +647,478 @@ TEST(AccessControlPlaneSupervisorTest, GatesEdgeFunctionsWatcherOnEnabledFlag) {
     EXPECT_TRUE(contains_event(enabled.events, "edge.start"));
 
     // Explicitly disabled: the index and script subscriptions never start
-    // and startup readiness is unaffected — it never waited on edge
-    // functions anyway.
+    // and startup readiness does not wait on edge functions.
     const TestModeProbeResult disabled = run_supervisor_probe(false, false);
     ASSERT_TRUE(disabled.started);
     EXPECT_FALSE(contains_event(disabled.events, "edge.start"));
+}
+
+TEST(AccessControlPlaneSupervisorTest, WaitsForInitialEdgeFunctionsBeforeStartCompletes) {
+    LifecycleEvents events;
+    FakeResourceLifecycle cat{.events = &events, .name = "cat"};
+    FakeResourceLifecycle nacos{.events = &events, .name = "nacos"};
+    auto config_service =
+            std::make_unique<FakeConfigService>(events, false, "", ProjectListReplay::Valid, false, false);
+    auto *config_ptr = config_service.get();
+    auto naming_service = std::make_unique<FakeNamingService>(events, false);
+
+    fiber::event::EventLoop coordinator_loop;
+    fiber::event::EventLoopGroup nacos_group(1);
+    fiber::event::EventLoopGroup cat_group(1);
+    fiber::event::EventLoopGroup http_workers(1);
+    nacos_group.start();
+    cat_group.start();
+    http_workers.start();
+
+    AccessControlPlaneOptions options;
+    options.config_watcher.project_list_data_id = "projects";
+    options.config_watcher.project_route_data_id_prefix = "routes.";
+    options.config_watcher.project_route_group = "routes-group";
+    options.gray_watcher.data_id = "gray";
+    options.gray_watcher.group = "gray-group";
+    options.edge_functions_watcher.index_data_id = "edge";
+    options.edge_functions_watcher.script_data_id_prefix = "edge.script.";
+    options.tls_certificate_watcher.data_id = "tls";
+    options.tls_certificate_watcher.group = "tls-group";
+    options.tls_enabled = false;
+    options.edge_functions_enabled = true;
+
+    constexpr std::string_view kScript = "$header.x_edge_token == 'ok'";
+    const std::string index = std::string(R"({"version":1,"functions":[{"name":"waf","sha256":")") +
+                              sha256_hex(kScript) + R"(","projects":{"include":["*"]}}]})";
+
+    bool start_finished = false;
+    bool start_succeeded = false;
+    std::size_t mounted_after_start = 0;
+    bool upgrade_ready_after_start = false;
+    bool completed = false;
+
+    {
+        AccessControlPlaneSupervisor supervisor(coordinator_loop, nacos_group.at(0), cat_group.at(0), http_workers,
+                                                std::move(options),
+                                                AccessControlPlaneDependencies{
+                                                        .config_service = std::move(config_service),
+                                                        .naming_service = std::move(naming_service),
+                                                        .cat_lifecycle = cat.adapter(),
+                                                        .nacos_lifecycle = nacos.adapter(),
+                                                });
+
+        auto sub_watch = config_ptr->subscribe_count();
+        fiber::async::spawn(coordinator_loop, [&]() -> fiber::async::DetachedTask {
+            auto started = co_await supervisor.start();
+            start_finished = true;
+            start_succeeded = started.has_value();
+            if (started) {
+                mounted_after_start = supervisor.route_store().pin()->edge_function_count();
+                upgrade_ready_after_start = supervisor.upgrade_ready();
+            }
+            co_await supervisor.shutdown();
+            completed = true;
+            coordinator_loop.stop();
+        });
+
+        fiber::async::spawn(coordinator_loop, [&]() -> fiber::async::DetachedTask {
+            auto snapshot = sub_watch.current();
+            while (!config_ptr->has_subscription("edge") || !config_ptr->has_subscription("routes.demo")) {
+                snapshot = co_await sub_watch.next(snapshot.version);
+            }
+            // Routes are already synchronized, but edge index has not arrived yet:
+            // start() must remain blocked.
+            co_await fiber::async::sleep(std::chrono::milliseconds(15));
+            EXPECT_FALSE(start_finished);
+            EXPECT_FALSE(supervisor.upgrade_ready());
+
+            // Push gray + non-empty edge index; script is still pending so start()
+            // must still remain blocked.
+            fiber::async::spawn(nacos_group.at(0), [config_ptr, index]() -> fiber::async::DetachedTask {
+                config_ptr->push("gray",
+                                 fiber::nacos::SubscriptionResult<fiber::nacos::ConfigData>{
+                                         .kind = fiber::nacos::ResultKind::Success,
+                                         .data = fiber::tests::make_config_data(fiber::nacos::ConfigState::NotFound),
+                                 });
+                config_ptr->push("edge", fiber::nacos::SubscriptionResult<fiber::nacos::ConfigData>{
+                                                 .kind = fiber::nacos::ResultKind::Success,
+                                                 .data = fiber::tests::make_config_data(
+                                                         fiber::nacos::ConfigState::Present, "edge-md5", index),
+                                         });
+                co_return;
+            });
+
+            while (!config_ptr->has_subscription("edge.script.waf")) {
+                snapshot = co_await sub_watch.next(snapshot.version);
+            }
+            co_await fiber::async::sleep(std::chrono::milliseconds(15));
+            EXPECT_FALSE(start_finished);
+            EXPECT_FALSE(supervisor.upgrade_ready());
+
+            // Delivering the verified script unblocks start() with the function mounted.
+            fiber::async::spawn(nacos_group.at(0), [config_ptr, kScript]() -> fiber::async::DetachedTask {
+                config_ptr->push("edge.script.waf",
+                                 fiber::nacos::SubscriptionResult<fiber::nacos::ConfigData>{
+                                         .kind = fiber::nacos::ResultKind::Success,
+                                         .data = fiber::tests::make_config_data(fiber::nacos::ConfigState::Present,
+                                                                                "waf-md5", std::string(kScript)),
+                                 });
+                co_return;
+            });
+            co_return;
+        });
+
+        coordinator_loop.run();
+    }
+
+    http_workers.stop();
+    http_workers.join();
+    cat_group.stop();
+    cat_group.join();
+    nacos_group.stop();
+    nacos_group.join();
+
+    EXPECT_TRUE(completed);
+    EXPECT_TRUE(start_finished);
+    EXPECT_TRUE(start_succeeded);
+    EXPECT_EQ(mounted_after_start, 1u);
+    EXPECT_TRUE(upgrade_ready_after_start);
+}
+
+TEST(AccessControlPlaneSupervisorTest, EmptyEdgeFunctionIndexUnblocksStartupImmediately) {
+    struct EmptyCase {
+        std::string name;
+        fiber::nacos::ConfigState state;
+        std::string content;
+    };
+    const std::vector<EmptyCase> cases = {
+            {.name = "not_found", .state = fiber::nacos::ConfigState::NotFound, .content = ""},
+            {.name = "empty_string", .state = fiber::nacos::ConfigState::Present, .content = ""},
+            {.name = "json_null", .state = fiber::nacos::ConfigState::Present, .content = "null"},
+            {.name = "empty_functions",
+             .state = fiber::nacos::ConfigState::Present,
+             .content = R"({"version":1,"functions":[]})"},
+    };
+
+    for (const auto &test_case: cases) {
+        SCOPED_TRACE(test_case.name);
+        LifecycleEvents events;
+        FakeResourceLifecycle cat{.events = &events, .name = "cat"};
+        FakeResourceLifecycle nacos{.events = &events, .name = "nacos"};
+        auto config_service =
+                std::make_unique<FakeConfigService>(events, false, "", ProjectListReplay::Valid, false, false);
+        auto *config_ptr = config_service.get();
+        auto naming_service = std::make_unique<FakeNamingService>(events, false);
+
+        fiber::event::EventLoop coordinator_loop;
+        fiber::event::EventLoopGroup nacos_group(1);
+        fiber::event::EventLoopGroup cat_group(1);
+        fiber::event::EventLoopGroup http_workers(1);
+        nacos_group.start();
+        cat_group.start();
+        http_workers.start();
+
+        AccessControlPlaneOptions options;
+        options.config_watcher.project_list_data_id = "projects";
+        options.config_watcher.project_route_data_id_prefix = "routes.";
+        options.config_watcher.project_route_group = "routes-group";
+        options.gray_watcher.data_id = "gray";
+        options.gray_watcher.group = "gray-group";
+        options.edge_functions_watcher.index_data_id = "edge";
+        options.tls_certificate_watcher.data_id = "tls";
+        options.tls_certificate_watcher.group = "tls-group";
+        options.tls_enabled = false;
+        options.edge_functions_enabled = true;
+
+        bool started_ok = false;
+        std::size_t mounted = 99;
+        bool completed = false;
+        {
+            AccessControlPlaneSupervisor supervisor(coordinator_loop, nacos_group.at(0), cat_group.at(0), http_workers,
+                                                    std::move(options),
+                                                    AccessControlPlaneDependencies{
+                                                            .config_service = std::move(config_service),
+                                                            .naming_service = std::move(naming_service),
+                                                            .cat_lifecycle = cat.adapter(),
+                                                            .nacos_lifecycle = nacos.adapter(),
+                                                    });
+            auto sub_watch = config_ptr->subscribe_count();
+            fiber::async::spawn(coordinator_loop, [&]() -> fiber::async::DetachedTask {
+                auto started = co_await supervisor.start();
+                started_ok = started.has_value();
+                if (started) {
+                    mounted = supervisor.route_store().pin()->edge_function_count();
+                }
+                co_await supervisor.shutdown();
+                completed = true;
+                coordinator_loop.stop();
+            });
+            fiber::async::spawn(coordinator_loop, [&]() -> fiber::async::DetachedTask {
+                auto snapshot = sub_watch.current();
+                while (!config_ptr->has_subscription("edge")) {
+                    snapshot = co_await sub_watch.next(snapshot.version);
+                }
+                fiber::async::spawn(nacos_group.at(0), [config_ptr, test_case]() -> fiber::async::DetachedTask {
+                    config_ptr->push("edge", fiber::nacos::SubscriptionResult<fiber::nacos::ConfigData>{
+                                                     .kind = fiber::nacos::ResultKind::Success,
+                                                     .data = fiber::tests::make_config_data(test_case.state, "edge-md5",
+                                                                                            test_case.content),
+                                             });
+                    co_return;
+                });
+                co_return;
+            });
+            coordinator_loop.run();
+        }
+        http_workers.stop();
+        http_workers.join();
+        cat_group.stop();
+        cat_group.join();
+        nacos_group.stop();
+        nacos_group.join();
+
+        EXPECT_TRUE(completed);
+        EXPECT_TRUE(started_ok);
+        EXPECT_EQ(mounted, 0u);
+    }
+}
+
+TEST(AccessControlPlaneSupervisorTest, InitialEdgeFunctionValidationFailureExitsImmediately) {
+    enum class EdgeFailureKind : std::uint8_t {
+        Sha256Mismatch,
+        ScriptMissing,
+        CompileFailed,
+        InvalidIndex,
+        IndexClosed,
+    };
+    struct FailureScenario {
+        std::string name;
+        EdgeFailureKind kind;
+        std::string expected_token;
+    };
+    const std::vector<FailureScenario> scenarios = {
+            {.name = "sha256_mismatch", .kind = EdgeFailureKind::Sha256Mismatch, .expected_token = "sha256_mismatch"},
+            {.name = "script_missing", .kind = EdgeFailureKind::ScriptMissing, .expected_token = "script_missing"},
+            {.name = "compile_failed",
+             .kind = EdgeFailureKind::CompileFailed,
+             .expected_token = "script_compile_failed"},
+            {.name = "invalid_index", .kind = EdgeFailureKind::InvalidIndex, .expected_token = "invalid_index"},
+            {.name = "index_closed", .kind = EdgeFailureKind::IndexClosed, .expected_token = "index_closed"},
+    };
+
+    for (const auto &scenario: scenarios) {
+        SCOPED_TRACE(scenario.name);
+        LifecycleEvents events;
+        FakeResourceLifecycle cat{.events = &events, .name = "cat"};
+        FakeResourceLifecycle nacos{.events = &events, .name = "nacos"};
+        auto config_service =
+                std::make_unique<FakeConfigService>(events, false, "", ProjectListReplay::Valid, false, false);
+        auto *config_ptr = config_service.get();
+        auto naming_service = std::make_unique<FakeNamingService>(events, false);
+
+        fiber::event::EventLoop coordinator_loop;
+        fiber::event::EventLoopGroup nacos_group(1);
+        fiber::event::EventLoopGroup cat_group(1);
+        fiber::event::EventLoopGroup http_workers(1);
+        nacos_group.start();
+        cat_group.start();
+        http_workers.start();
+
+        AccessControlPlaneOptions options;
+        // Zero timeout means infinite wait — verifies validation failure exits
+        // immediately rather than waiting on a startup timeout.
+        options.initial_config_timeout = std::chrono::milliseconds(0);
+        options.config_watcher.project_list_data_id = "projects";
+        options.config_watcher.project_route_data_id_prefix = "routes.";
+        options.config_watcher.project_route_group = "routes-group";
+        options.gray_watcher.data_id = "gray";
+        options.gray_watcher.group = "gray-group";
+        options.edge_functions_watcher.index_data_id = "edge";
+        options.edge_functions_watcher.script_data_id_prefix = "edge.script.";
+        options.tls_certificate_watcher.data_id = "tls";
+        options.tls_certificate_watcher.group = "tls-group";
+        options.tls_enabled = false;
+        options.edge_functions_enabled = true;
+
+        std::optional<AccessServerRuntimeErrorCode> error_code;
+        std::string error_message;
+        bool completed = false;
+
+        {
+            AccessControlPlaneSupervisor supervisor(coordinator_loop, nacos_group.at(0), cat_group.at(0), http_workers,
+                                                    std::move(options),
+                                                    AccessControlPlaneDependencies{
+                                                            .config_service = std::move(config_service),
+                                                            .naming_service = std::move(naming_service),
+                                                            .cat_lifecycle = cat.adapter(),
+                                                            .nacos_lifecycle = nacos.adapter(),
+                                                    });
+            auto sub_watch = config_ptr->subscribe_count();
+            fiber::async::spawn(coordinator_loop, [&]() -> fiber::async::DetachedTask {
+                auto started = co_await supervisor.start();
+                EXPECT_FALSE(started.has_value());
+                if (!started) {
+                    error_code = started.error().code;
+                    error_message = started.error().message;
+                }
+                co_await supervisor.shutdown();
+                completed = true;
+                coordinator_loop.stop();
+            });
+
+            fiber::async::spawn(coordinator_loop, [&]() -> fiber::async::DetachedTask {
+                auto snapshot = sub_watch.current();
+                while (!config_ptr->has_subscription("edge")) {
+                    snapshot = co_await sub_watch.next(snapshot.version);
+                }
+                if (scenario.kind == EdgeFailureKind::InvalidIndex) {
+                    fiber::async::spawn(nacos_group.at(0), [config_ptr]() -> fiber::async::DetachedTask {
+                        config_ptr->push("edge", fiber::nacos::SubscriptionResult<fiber::nacos::ConfigData>{
+                                                         .kind = fiber::nacos::ResultKind::Success,
+                                                         .data = fiber::tests::make_config_data(
+                                                                 fiber::nacos::ConfigState::Present, "bad", "{"),
+                                                 });
+                        co_return;
+                    });
+                    co_return;
+                }
+                if (scenario.kind == EdgeFailureKind::IndexClosed) {
+                    fiber::async::spawn(nacos_group.at(0), [config_ptr]() -> fiber::async::DetachedTask {
+                        config_ptr->push("edge", fiber::nacos::SubscriptionResult<fiber::nacos::ConfigData>{
+                                                         .kind = fiber::nacos::ResultKind::Closed,
+                                                 });
+                        co_return;
+                    });
+                    co_return;
+                }
+
+                const std::string bad_compile_script = "$context.request_id == 'nope'";
+                const std::string good_script = "$header.x_edge_token == 'ok'";
+                const std::string expected_sha = scenario.kind == EdgeFailureKind::CompileFailed
+                                                         ? sha256_hex(bad_compile_script)
+                                                         : sha256_hex(good_script);
+                const std::string index = std::string(R"({"version":1,"functions":[{"name":"waf","sha256":")") +
+                                          expected_sha + R"(","projects":{"include":["*"]}}]})";
+                fiber::async::spawn(nacos_group.at(0), [config_ptr, index]() -> fiber::async::DetachedTask {
+                    config_ptr->push("edge", fiber::nacos::SubscriptionResult<fiber::nacos::ConfigData>{
+                                                     .kind = fiber::nacos::ResultKind::Success,
+                                                     .data = fiber::tests::make_config_data(
+                                                             fiber::nacos::ConfigState::Present, "edge-md5", index),
+                                             });
+                    co_return;
+                });
+
+                while (!config_ptr->has_subscription("edge.script.waf")) {
+                    snapshot = co_await sub_watch.next(snapshot.version);
+                }
+                fiber::async::spawn(
+                        nacos_group.at(0),
+                        [config_ptr, kind = scenario.kind, bad_compile_script]() -> fiber::async::DetachedTask {
+                            if (kind == EdgeFailureKind::ScriptMissing) {
+                                config_ptr->push("edge.script.waf",
+                                                 fiber::nacos::SubscriptionResult<fiber::nacos::ConfigData>{
+                                                         .kind = fiber::nacos::ResultKind::Success,
+                                                         .data = fiber::tests::make_config_data(
+                                                                 fiber::nacos::ConfigState::NotFound),
+                                                 });
+                            } else if (kind == EdgeFailureKind::Sha256Mismatch) {
+                                config_ptr->push(
+                                        "edge.script.waf",
+                                        fiber::nacos::SubscriptionResult<fiber::nacos::ConfigData>{
+                                                .kind = fiber::nacos::ResultKind::Success,
+                                                .data = fiber::tests::make_config_data(
+                                                        fiber::nacos::ConfigState::Present, "wrong", "tampered"),
+                                        });
+                            } else {
+                                config_ptr->push("edge.script.waf",
+                                                 fiber::nacos::SubscriptionResult<fiber::nacos::ConfigData>{
+                                                         .kind = fiber::nacos::ResultKind::Success,
+                                                         .data = fiber::tests::make_config_data(
+                                                                 fiber::nacos::ConfigState::Present, "bad-compile",
+                                                                 bad_compile_script),
+                                                 });
+                            }
+                            co_return;
+                        });
+                co_return;
+            });
+
+            coordinator_loop.run();
+        }
+
+        http_workers.stop();
+        http_workers.join();
+        cat_group.stop();
+        cat_group.join();
+        nacos_group.stop();
+        nacos_group.join();
+
+        EXPECT_TRUE(completed);
+        ASSERT_TRUE(error_code.has_value());
+        EXPECT_EQ(*error_code, AccessServerRuntimeErrorCode::InitialEdgeFunctionsUnavailable);
+        EXPECT_NE(error_message.find(scenario.expected_token), std::string::npos) << error_message;
+    }
+}
+
+TEST(AccessControlPlaneSupervisorTest, TimesOutWhenInitialEdgeFunctionsNeverArrive) {
+    LifecycleEvents events;
+    FakeResourceLifecycle cat{.events = &events, .name = "cat"};
+    FakeResourceLifecycle nacos{.events = &events, .name = "nacos"};
+    auto config_service =
+            std::make_unique<FakeConfigService>(events, false, "", ProjectListReplay::Valid, false, false);
+    auto naming_service = std::make_unique<FakeNamingService>(events, false);
+
+    fiber::event::EventLoop coordinator_loop;
+    fiber::event::EventLoopGroup nacos_group(1);
+    fiber::event::EventLoopGroup cat_group(1);
+    fiber::event::EventLoopGroup http_workers(1);
+    nacos_group.start();
+    cat_group.start();
+    http_workers.start();
+
+    AccessControlPlaneOptions options;
+    options.initial_config_timeout = std::chrono::milliseconds(20);
+    options.config_watcher.project_list_data_id = "projects";
+    options.config_watcher.project_route_data_id_prefix = "routes.";
+    options.config_watcher.project_route_group = "routes-group";
+    options.gray_watcher.data_id = "gray";
+    options.gray_watcher.group = "gray-group";
+    options.edge_functions_watcher.index_data_id = "edge";
+    options.tls_certificate_watcher.data_id = "tls";
+    options.tls_certificate_watcher.group = "tls-group";
+    options.tls_enabled = false;
+    options.edge_functions_enabled = true;
+
+    std::optional<AccessServerRuntimeErrorCode> error_code;
+    bool completed = false;
+    {
+        AccessControlPlaneSupervisor supervisor(coordinator_loop, nacos_group.at(0), cat_group.at(0), http_workers,
+                                                std::move(options),
+                                                AccessControlPlaneDependencies{
+                                                        .config_service = std::move(config_service),
+                                                        .naming_service = std::move(naming_service),
+                                                        .cat_lifecycle = cat.adapter(),
+                                                        .nacos_lifecycle = nacos.adapter(),
+                                                });
+        fiber::async::spawn(coordinator_loop, [&]() -> fiber::async::DetachedTask {
+            auto started = co_await supervisor.start();
+            EXPECT_FALSE(started.has_value());
+            if (!started) {
+                error_code = started.error().code;
+            }
+            co_await supervisor.shutdown();
+            completed = true;
+            coordinator_loop.stop();
+        });
+        coordinator_loop.run();
+    }
+
+    http_workers.stop();
+    http_workers.join();
+    cat_group.stop();
+    cat_group.join();
+    nacos_group.stop();
+    nacos_group.join();
+
+    EXPECT_TRUE(completed);
+    ASSERT_TRUE(error_code.has_value());
+    EXPECT_EQ(*error_code, AccessServerRuntimeErrorCode::InitialEdgeFunctionsTimeout);
 }
 
 TEST(AccessControlPlaneSupervisorTest, KeepsResourceLifecycleAsSmallNonPolymorphicValue) {

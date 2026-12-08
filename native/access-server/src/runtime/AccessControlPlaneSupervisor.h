@@ -169,6 +169,8 @@ private:
     wait_for_access_config(std::chrono::steady_clock::time_point deadline) noexcept;
     [[nodiscard]] async::Task<std::expected<AccessControlPlaneReady, AccessServerRuntimeError>>
     wait_for_tls_certificate(std::chrono::steady_clock::time_point deadline) noexcept;
+    [[nodiscard]] async::Task<std::expected<void, AccessServerRuntimeError>>
+    wait_for_edge_functions(std::chrono::steady_clock::time_point deadline) noexcept;
 
     event::EventLoop *coordinator_loop_ = nullptr;
     event::EventLoop *nacos_loop_ = nullptr;

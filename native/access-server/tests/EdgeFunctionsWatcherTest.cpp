@@ -178,12 +178,13 @@ fiber::async::Task<void> yield_updates() {
     }
 }
 
-using ReadinessWatch = fiber::async::Watch<bool>;
+using ReadinessWatch = fiber::async::Watch<fiber::access_server::EdgeFunctionsReadiness>;
+using fiber::access_server::EdgeFunctionsReadinessState;
 
 fiber::async::Task<void> wait_for_readiness(ReadinessWatch::Subscriber &readiness, ReadinessWatch::Snapshot &snapshot,
-                                            bool value) {
+                                            EdgeFunctionsReadinessState state) {
     snapshot = readiness.current();
-    while (!snapshot.value || *snapshot.value != value) {
+    while (!snapshot.value || snapshot.value->state != state) {
         snapshot = co_await readiness.next(snapshot.version);
     }
 }
@@ -248,10 +249,18 @@ constexpr std::string_view kBadScript = "$context.request_id == 'nope'";
 
 // Coroutine bodies may only use EXPECT_* (fatal asserts expand to `return`),
 // so the pointer-shaped checks live in these plain functions.
-void expect_readiness_value(const ReadinessWatch::Snapshot &snapshot, bool value) {
+void expect_readiness_value(const ReadinessWatch::Snapshot &snapshot, EdgeFunctionsReadinessState state,
+                            std::optional<std::string_view> stage = std::nullopt,
+                            std::optional<std::string_view> code = std::nullopt) {
     ASSERT_TRUE(snapshot.value);
     if (snapshot.value) {
-        EXPECT_EQ(*snapshot.value, value);
+        EXPECT_EQ(snapshot.value->state, state);
+        if (stage) {
+            EXPECT_EQ(snapshot.value->stage, *stage);
+        }
+        if (code) {
+            EXPECT_EQ(snapshot.value->code, *code);
+        }
     }
 }
 
@@ -329,6 +338,7 @@ TEST(EdgeFunctionsWatcherTest, NotFoundIndexWithoutActiveSetIsQuiet) {
         EXPECT_TRUE(watcher.start());
         EXPECT_EQ(watcher.state(), fiber::access_server::EdgeFunctionsWatcherState::Running);
         EXPECT_EQ(service.subscriptions(fiber::access_server::kEdgeFunctionsIndexDataId), 1u);
+        expect_readiness_value(readiness.current(), EdgeFunctionsReadinessState::Awaiting);
 
         service.push_not_found(fiber::access_server::kEdgeFunctionsIndexDataId);
         co_await yield_updates();
@@ -337,7 +347,7 @@ TEST(EdgeFunctionsWatcherTest, NotFoundIndexWithoutActiveSetIsQuiet) {
         EXPECT_FALSE(watcher.last_failure().has_value());
         EXPECT_EQ(watcher.script_subscription_count(), 0u);
         EXPECT_EQ(store.pin()->edge_function_count(), 0u);
-        expect_readiness_value(readiness.current(), false);
+        expect_readiness_value(readiness.current(), EdgeFunctionsReadinessState::Ready);
         EXPECT_TRUE(metrics.events.empty());
         expect_evidence(evidence,
                         {
@@ -387,7 +397,7 @@ TEST(EdgeFunctionsWatcherTest, AssemblesAndPublishesVerifiedSet) {
         EXPECT_FALSE(watcher.last_failure().has_value());
         EXPECT_TRUE(metrics.saw(fiber::access_server::AccessConfigMetricEvent::EdgeFunctionSetPublished));
         EXPECT_FALSE(metrics.saw(fiber::access_server::AccessConfigMetricEvent::EdgeFunctionSetRemoved));
-        expect_readiness_value(readiness.current(), true);
+        expect_readiness_value(readiness.current(), EdgeFunctionsReadinessState::Ready);
         expect_evidence(evidence,
                         {
                                 .watcher_state = "running",
@@ -454,7 +464,7 @@ TEST(EdgeFunctionsWatcherTest, CustomDataIdAndGroupOptionsDriveSubscriptions) {
         EXPECT_EQ(store.pin()->edge_function_count(), 1u);
         EXPECT_EQ(watcher.successful_updates(), 1u);
         EXPECT_EQ(watcher.failed_updates(), 0u);
-        expect_readiness_value(readiness.current(), true);
+        expect_readiness_value(readiness.current(), EdgeFunctionsReadinessState::Ready);
 
         co_await watcher.shutdown();
         completed = true;
@@ -498,7 +508,7 @@ TEST(EdgeFunctionsWatcherTest, AllOrNothingUntilEveryScriptVerified) {
 
         service.push(script_data_id("b"), script_b);
         ReadinessWatch::Snapshot snapshot;
-        co_await wait_for_readiness(readiness, snapshot, true);
+        co_await wait_for_readiness(readiness, snapshot, EdgeFunctionsReadinessState::Ready);
         EXPECT_EQ(store.pin()->edge_function_count(), 2u);
         EXPECT_EQ(store.pin()->edge_function_script_bytes(), script_a.size() + script_b.size());
         EXPECT_EQ(watcher.successful_updates(), 1u);
@@ -532,7 +542,7 @@ TEST(EdgeFunctionsWatcherTest, ShaMismatchRetainsActiveSetAndRecovers) {
         service.push(fiber::access_server::kEdgeFunctionsIndexDataId, index_json(function_json("waf", sha)), "idx-1");
         service.push(script_data_id("waf"), script);
         ReadinessWatch::Snapshot snapshot;
-        co_await wait_for_readiness(readiness, snapshot, true);
+        co_await wait_for_readiness(readiness, snapshot, EdgeFunctionsReadinessState::Ready);
         EXPECT_EQ(store.pin()->edge_function_count(), 1u);
         const auto active = store.pin();
 
@@ -549,7 +559,7 @@ TEST(EdgeFunctionsWatcherTest, ShaMismatchRetainsActiveSetAndRecovers) {
         EXPECT_EQ(watcher.failed_updates(), 1u);
         expect_failure(watcher.last_failure(), "script", "sha256_mismatch");
         EXPECT_TRUE(metrics.saw(fiber::access_server::AccessConfigMetricEvent::EdgeFunctionScriptRejected));
-        expect_readiness_value(readiness.current(), false);
+        expect_readiness_value(readiness.current(), EdgeFunctionsReadinessState::Failed);
         expect_evidence(evidence,
                         {
                                 .candidate_status = fiber::access_server::AccessActivationCandidateStatus::Rejected,
@@ -558,7 +568,7 @@ TEST(EdgeFunctionsWatcherTest, ShaMismatchRetainsActiveSetAndRecovers) {
 
         // Publishing the payload the index actually references recovers.
         service.push(script_data_id("waf"), replacement);
-        co_await wait_for_readiness(readiness, snapshot, true);
+        co_await wait_for_readiness(readiness, snapshot, EdgeFunctionsReadinessState::Ready);
         EXPECT_EQ(store.pin()->edge_function_count(), 1u);
         EXPECT_EQ(store.pin()->edge_function_script_bytes(), replacement.size());
         EXPECT_EQ(watcher.successful_updates(), 2u);
@@ -599,7 +609,7 @@ TEST(EdgeFunctionsWatcherTest, ScriptPublishedBeforeIndexActivatesWhenIndexArriv
                      index_json(function_json("waf", sha256_hex(script))), "idx-1");
         service.push(script_data_id("waf"), script);
         ReadinessWatch::Snapshot snapshot;
-        co_await wait_for_readiness(readiness, snapshot, true);
+        co_await wait_for_readiness(readiness, snapshot, EdgeFunctionsReadinessState::Ready);
         const auto active = store.pin();
 
         const std::string replacement = "$header.x_edge_token == 'replacement'";
@@ -613,7 +623,7 @@ TEST(EdgeFunctionsWatcherTest, ScriptPublishedBeforeIndexActivatesWhenIndexArriv
         EXPECT_EQ(store.pin()->edge_function_script_bytes(), replacement.size());
         EXPECT_EQ(watcher.successful_updates(), 2u);
         EXPECT_FALSE(watcher.last_failure().has_value());
-        expect_readiness_value(readiness.current(), true);
+        expect_readiness_value(readiness.current(), EdgeFunctionsReadinessState::Ready);
         expect_evidence(evidence,
                         {
                                 .candidate_status = fiber::access_server::AccessActivationCandidateStatus::Accepted,
@@ -645,7 +655,7 @@ TEST(EdgeFunctionsWatcherTest, CompileFailureRetainsActiveSet) {
                      index_json(function_json("waf", sha256_hex(script))), "idx-1");
         service.push(script_data_id("waf"), script);
         ReadinessWatch::Snapshot snapshot;
-        co_await wait_for_readiness(readiness, snapshot, true);
+        co_await wait_for_readiness(readiness, snapshot, EdgeFunctionsReadinessState::Ready);
         const auto active = store.pin();
         EXPECT_EQ(active->edge_function_count(), 1u);
 
@@ -662,7 +672,7 @@ TEST(EdgeFunctionsWatcherTest, CompileFailureRetainsActiveSet) {
         EXPECT_EQ(watcher.failed_updates(), 1u);
         expect_failure(watcher.last_failure(), "compile", "script_compile_failed");
         EXPECT_TRUE(metrics.saw(fiber::access_server::AccessConfigMetricEvent::EdgeFunctionCompileFailed));
-        expect_readiness_value(readiness.current(), false);
+        expect_readiness_value(readiness.current(), EdgeFunctionsReadinessState::Failed);
 
         co_await watcher.shutdown();
         completed = true;
@@ -688,7 +698,7 @@ TEST(EdgeFunctionsWatcherTest, ScriptNotFoundRetainsActiveSet) {
                      index_json(function_json("waf", sha256_hex(script))), "idx-1");
         service.push(script_data_id("waf"), script);
         ReadinessWatch::Snapshot snapshot;
-        co_await wait_for_readiness(readiness, snapshot, true);
+        co_await wait_for_readiness(readiness, snapshot, EdgeFunctionsReadinessState::Ready);
         const auto active = store.pin();
 
         service.push_not_found(script_data_id("waf"));
@@ -696,7 +706,7 @@ TEST(EdgeFunctionsWatcherTest, ScriptNotFoundRetainsActiveSet) {
         EXPECT_EQ(store.pin(), active);
         EXPECT_EQ(watcher.failed_updates(), 1u);
         expect_failure(watcher.last_failure(), "script", "script_missing");
-        expect_readiness_value(readiness.current(), false);
+        expect_readiness_value(readiness.current(), EdgeFunctionsReadinessState::Failed);
 
         co_await watcher.shutdown();
         completed = true;
@@ -725,7 +735,7 @@ TEST(EdgeFunctionsWatcherTest, NullIndexUnmountsEverything) {
                      index_json(function_json("waf", sha256_hex(script))), "idx-1");
         service.push(script_data_id("waf"), script);
         ReadinessWatch::Snapshot snapshot;
-        co_await wait_for_readiness(readiness, snapshot, true);
+        co_await wait_for_readiness(readiness, snapshot, EdgeFunctionsReadinessState::Ready);
         EXPECT_EQ(store.pin()->edge_function_count(), 1u);
 
         // JSON null (or an empty functions array) is the explicit unmount.
@@ -738,7 +748,8 @@ TEST(EdgeFunctionsWatcherTest, NullIndexUnmountsEverything) {
         EXPECT_EQ(watcher.script_subscription_count(), 0u);
         EXPECT_EQ(service.subscribe_attempts(script_data_id("waf")), 1u);
         EXPECT_TRUE(metrics.saw(fiber::access_server::AccessConfigMetricEvent::EdgeFunctionSetRemoved));
-        expect_readiness_value(readiness.current(), true); // an empty set is a valid active state
+        expect_readiness_value(readiness.current(),
+                               EdgeFunctionsReadinessState::Ready); // an empty set is a valid active state
         expect_evidence(evidence, {
                                           .generation = 2u,
                                           .function_count = 0u,
@@ -773,7 +784,7 @@ TEST(EdgeFunctionsWatcherTest, EmptyIndexContentKeepsCurrentSet) {
                      index_json(function_json("waf", sha256_hex(script))), "idx-1");
         service.push(script_data_id("waf"), script);
         ReadinessWatch::Snapshot snapshot;
-        co_await wait_for_readiness(readiness, snapshot, true);
+        co_await wait_for_readiness(readiness, snapshot, EdgeFunctionsReadinessState::Ready);
         const auto active = store.pin();
         EXPECT_EQ(active->edge_function_count(), 1u);
 
@@ -787,7 +798,7 @@ TEST(EdgeFunctionsWatcherTest, EmptyIndexContentKeepsCurrentSet) {
         EXPECT_EQ(watcher.script_subscription_count(), 1u);
         EXPECT_FALSE(watcher.last_failure().has_value());
         EXPECT_FALSE(metrics.saw(fiber::access_server::AccessConfigMetricEvent::EdgeFunctionSetRemoved));
-        expect_readiness_value(readiness.current(), true);
+        expect_readiness_value(readiness.current(), EdgeFunctionsReadinessState::Ready);
         expect_evidence(evidence,
                         {
                                 .candidate_status = fiber::access_server::AccessActivationCandidateStatus::Accepted,
@@ -824,7 +835,7 @@ TEST(EdgeFunctionsWatcherTest, IndexUpdateStopsRemovedScriptAndReusesCompile) {
         service.push(script_data_id("a"), script_a);
         service.push(script_data_id("b"), script_b);
         ReadinessWatch::Snapshot snapshot;
-        co_await wait_for_readiness(readiness, snapshot, true);
+        co_await wait_for_readiness(readiness, snapshot, EdgeFunctionsReadinessState::Ready);
         EXPECT_EQ(store.pin()->edge_function_count(), 2u);
         EXPECT_EQ(watcher.compiled_cache_size(), 2u);
 
@@ -876,7 +887,7 @@ TEST(EdgeFunctionsWatcherTest, BodyScriptCompilesAndSharesContentAddressedCache)
         service.push(script_data_id("fn-a"), script);
         service.push(script_data_id("fn-b"), script);
         ReadinessWatch::Snapshot snapshot;
-        co_await wait_for_readiness(readiness, snapshot, true);
+        co_await wait_for_readiness(readiness, snapshot, EdgeFunctionsReadinessState::Ready);
         EXPECT_EQ(store.pin()->edge_function_count(), 2u);
         EXPECT_EQ(watcher.compiled_cache_size(), 1u);
         EXPECT_EQ(watcher.successful_updates(), 1u);
@@ -901,6 +912,7 @@ TEST(EdgeFunctionsWatcherTest, ScriptSubscriptionStartFailureIsReported) {
 
     fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
         EXPECT_TRUE(watcher.start());
+        auto readiness = watcher.subscribe_readiness();
         service.fail_subscriptions(script_data_id("waf"), 1,
                                    fiber::nacos::ConfigServiceError{
                                            .code = fiber::nacos::ConfigServiceErrorCode::Transport,
@@ -914,6 +926,8 @@ TEST(EdgeFunctionsWatcherTest, ScriptSubscriptionStartFailureIsReported) {
         co_await yield_updates();
         EXPECT_EQ(watcher.failed_updates(), 1u);
         expect_failure(watcher.last_failure(), "subscription", "script_subscribe_failed");
+        expect_readiness_value(readiness.current(), EdgeFunctionsReadinessState::Failed, "subscription",
+                               "script_subscribe_failed");
         if (watcher.last_failure()) {
             EXPECT_NE(watcher.last_failure()->detail.find(script_data_id("waf")), std::string::npos);
         }
@@ -957,10 +971,12 @@ TEST(EdgeFunctionsWatcherTest, InvalidIndexIsDecodeFailure) {
 
     fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
         EXPECT_TRUE(watcher.start());
+        auto readiness = watcher.subscribe_readiness();
         service.push(fiber::access_server::kEdgeFunctionsIndexDataId, "{", "idx-1");
         co_await yield_updates();
         EXPECT_EQ(watcher.failed_updates(), 1u);
         expect_failure(watcher.last_failure(), "decode", "invalid_index");
+        expect_readiness_value(readiness.current(), EdgeFunctionsReadinessState::Failed, "decode", "invalid_index");
         EXPECT_EQ(store.pin()->edge_function_count(), 0u);
         EXPECT_EQ(watcher.script_subscription_count(), 0u);
         EXPECT_TRUE(metrics.saw(fiber::access_server::AccessConfigMetricEvent::EdgeFunctionIndexDecodeFailed));
@@ -992,7 +1008,7 @@ TEST(EdgeFunctionsWatcherTest, IndexClosedMarksWatcherFailedAndIgnoresLaterPushe
                      index_json(function_json("waf", sha256_hex(script))), "idx-1");
         service.push(script_data_id("waf"), script);
         ReadinessWatch::Snapshot snapshot;
-        co_await wait_for_readiness(readiness, snapshot, true);
+        co_await wait_for_readiness(readiness, snapshot, EdgeFunctionsReadinessState::Ready);
         const auto active = store.pin();
 
         service.close(fiber::access_server::kEdgeFunctionsIndexDataId);
@@ -1001,7 +1017,7 @@ TEST(EdgeFunctionsWatcherTest, IndexClosedMarksWatcherFailedAndIgnoresLaterPushe
         EXPECT_EQ(watcher.failed_updates(), 1u);
         expect_failure(watcher.last_failure(), "subscription", "index_closed");
         EXPECT_EQ(store.pin(), active); // the serving set survives
-        expect_readiness_value(readiness.current(), false);
+        expect_readiness_value(readiness.current(), EdgeFunctionsReadinessState::Failed);
         EXPECT_TRUE(metrics.saw(fiber::access_server::AccessConfigMetricEvent::EdgeFunctionIndexSubscriptionFailed));
         expect_evidence(evidence, {.watcher_state = "failed"});
 
@@ -1029,6 +1045,7 @@ TEST(EdgeFunctionsWatcherTest, OversizedScriptIsRejected) {
 
     fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
         EXPECT_TRUE(watcher.start());
+        auto readiness = watcher.subscribe_readiness();
         const std::string oversized(
                 fiber::access_server::kAccessConfigLimits.edge_functions.max_script_payload_bytes + 1U, 'x');
         const std::string sha = sha256_hex(oversized);
@@ -1038,6 +1055,7 @@ TEST(EdgeFunctionsWatcherTest, OversizedScriptIsRejected) {
         EXPECT_EQ(store.pin()->edge_function_count(), 0u);
         EXPECT_EQ(watcher.failed_updates(), 1u);
         expect_failure(watcher.last_failure(), "script", "script_too_large");
+        expect_readiness_value(readiness.current(), EdgeFunctionsReadinessState::Failed, "script", "script_too_large");
 
         co_await watcher.shutdown();
         completed = true;

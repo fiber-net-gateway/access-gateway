@@ -67,6 +67,10 @@ std::string_view access_server_runtime_stage_name(AccessServerRuntimeErrorCode c
             return "receive initial TLS certificate snapshot";
         case AccessServerRuntimeErrorCode::InitialTlsCertificateTimeout:
             return "wait for initial TLS certificate snapshot";
+        case AccessServerRuntimeErrorCode::InitialEdgeFunctionsUnavailable:
+            return "synchronize initial edge-function configuration";
+        case AccessServerRuntimeErrorCode::InitialEdgeFunctionsTimeout:
+            return "wait for initial edge-function configuration";
         case AccessServerRuntimeErrorCode::Bind:
             return "bind gateway listener";
         case AccessServerRuntimeErrorCode::BindMetrics:

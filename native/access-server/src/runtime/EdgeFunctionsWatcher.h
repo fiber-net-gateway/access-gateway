@@ -35,6 +35,19 @@ enum class EdgeFunctionsWatcherState : std::uint8_t {
     Stopped,
 };
 
+enum class EdgeFunctionsReadinessState : std::uint8_t {
+    Awaiting,
+    Ready,
+    Failed,
+};
+
+struct EdgeFunctionsReadiness {
+    EdgeFunctionsReadinessState state = EdgeFunctionsReadinessState::Awaiting;
+    std::string stage;
+    std::string code;
+    std::string detail;
+};
+
 struct EdgeFunctionsWatcherOptions {
     // Index Data ID and script Data ID prefix: configurable via
     // ACCESS_SERVER_EDGE_FUNCTIONS_DATA_ID / ACCESS_SERVER_EDGE_FUNCTION_SCRIPT_DATA_ID_PREFIX
@@ -76,7 +89,9 @@ public:
 
     [[nodiscard]] std::expected<void, nacos::ConfigServiceError> start();
     [[nodiscard]] async::Task<void> shutdown() noexcept;
-    [[nodiscard]] async::Watch<bool>::Subscriber subscribe_readiness() { return readiness_.subscribe(); }
+    [[nodiscard]] async::Watch<EdgeFunctionsReadiness>::Subscriber subscribe_readiness() {
+        return readiness_.subscribe();
+    }
 
     [[nodiscard]] EdgeFunctionsWatcherState state() const noexcept { return state_; }
     [[nodiscard]] std::uint64_t successful_updates() const noexcept { return successful_updates_; }
@@ -116,6 +131,8 @@ private:
     // verified and compiles; returns true when the active set changed.
     bool try_assemble();
     void report_failure(std::string_view stage, std::string_view code, std::string detail);
+    void publish_readiness_ready() noexcept;
+    void publish_readiness_failed(std::string_view stage, std::string_view code, std::string_view detail);
     void emit_event(AccessConfigMetricEvent event) noexcept;
     void publish_evidence() const noexcept;
     void mark_active(std::size_t function_count, std::size_t script_bytes) noexcept;
@@ -123,8 +140,8 @@ private:
     [[nodiscard]] std::shared_ptr<EdgeFunctionProgram> compile_cached(const std::string &sha256_hex,
                                                                       std::string_view source, bool &compiled);
 
-    async::Watch<bool> readiness_{false};
-    std::optional<async::Watch<bool>::Publisher> readiness_publisher_;
+    async::Watch<EdgeFunctionsReadiness> readiness_{EdgeFunctionsReadiness{}};
+    std::optional<async::Watch<EdgeFunctionsReadiness>::Publisher> readiness_publisher_;
     event::EventLoop *loop_ = nullptr;
     nacos::ConfigService *config_service_ = nullptr;
     RouteConfigStore *store_ = nullptr;
@@ -154,6 +171,7 @@ private:
     std::int64_t active_at_unix_millis_ = 0;
     std::size_t active_function_count_ = 0;
     std::size_t active_script_bytes_ = 0;
+    bool initial_synchronized_ = false;
 };
 
 } // namespace fiber::access_server
