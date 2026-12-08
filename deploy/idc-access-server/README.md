@@ -1,10 +1,12 @@
-# idc-access-server 部署包（不经 Console）
+# idc-access-server 部署包（直接发布到 Nacos）
 
 `idc-access-server` 是机房内的明文数据面入口（`native/access-server/src/idc_main.cpp`）：只起一个
-HTTP/1.1 业务端口和一个 metrics 端口，TLS 开启时拒绝启动。本目录用于**不经过 Console** 部署它——节点配置以文件形式维护，
-由 `publish.py` 直接发布到 Nacos，实例按 Nacos 通道订阅。
+HTTP/1.1 业务端口和一个 metrics 端口，TLS 开启时拒绝启动。本目录用于**不经任何控制面**部署它——节点配置以文件形式维护，
+由 `publish.py` 直接发布到 Nacos，实例按 Nacos 通道订阅。它既不经过本仓库自带的 Console（`web/` + `server/`），
+也不经过仓库之外的管理台。
 
-需要 TLS、HTTP/2、HTTP/3 时用 `access-server`；需要审批、版本和激活证据工作流时用控制台。经本包发布的配置不会出现在任何控制台里。
+需要 TLS、HTTP/2、HTTP/3 时用 `access-server`。审批、发布历史和按实例的激活证据不在本包范围内。
+经本包发布的配置只存在于节点目录和 Nacos 里，管理台看不到它。
 
 > **进 git 的只有模板和工具。** 真实节点目录里有内网域名、服务器地址、服务名和 Nacos 地址，属于敏感信息，
 > 不要提交到仓库：放在仓库之外，或放在被忽略的目录（如 `temp/`）里。本目录的 `nodes/example/`
@@ -123,10 +125,15 @@ Nacos 不可达时启动失败。
 | `timeout`         | 默认 60 秒（等首个响应字节），长请求要显式调大                                                                                                                             |
 | 文件一致性        | `node.json` 列出的 project 必须有路由文件，路由文件也必须被列出                                                                                                            |
 
-`node.json` 的 `group` 为 `IDC-HOST` 时，Data ID 必须避开控制台机房内域名流程的标准名字
-（`ploto.unified-access.idc.<集群>.projects` 和 `ploto.unified-access.idc.route.<project>`）：
-控制台每次发布都会用自己的域名表重写前者，后者全集群共享。用带点的节点级名字，例如
-`ploto.unified-access.idc.node.<节点>.projects`，脚本会拒绝不合规的写法。
+`node.json` 的 `group` 为 `IDC-HOST` 时，Data ID 必须避开管理台「机房内域名」流程的标准名字
+（`ploto.unified-access.idc.<集群>.projects` 和 `ploto.unified-access.idc.route.<project>`）。
+这里的「管理台」指仓库之外、实际在用的那套控制面前后端，不是本仓库自带的 Console。那条流程每次发布都会用自己的域名表
+重写前一个 Data ID，后一个则全集群共享。用带点的节点级名字，例如 `ploto.unified-access.idc.node.<节点>.projects`，
+脚本会拒绝不合规的写法。
+
+一个实例只订阅 `node.json` 对应的这一组 Data ID。管理台「机房内域名」流程发布的是它自己的
+`ploto.unified-access.idc.<集群>.projects`，本包部署的实例不会加载。要让同一台机器同时承载两类域名，
+需要再起一个实例（另一个端口）去订阅管理台的集群列表。
 
 ## 影子验证与切换（替换一台机器上现有的网关时）
 

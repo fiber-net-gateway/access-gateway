@@ -26,5 +26,5 @@
    python3 deploy/idc-access-server/publish.py --node "$NODE" --offline --env "$NODE/idc-access-server.env"
    ```
 
-节点名只能用字母、数字和连字符。Data ID 里用 `node.<节点名>` 这一段，是为了和控制台机房内域名流程的
+节点名只能用字母、数字和连字符。Data ID 里用 `node.<节点名>` 这一段，是为了和管理台「机房内域名」流程的
 标准 Data ID 隔开，原因见[部署包说明](../../README.md)。

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Publish one idc-access-server node's configuration to Nacos without the console.
+"""Publish one idc-access-server node's configuration to Nacos without a control plane.
+
+Neither this repository's Console nor an external management console is
+involved: the configuration comes from the node directory alone.
 
 A node directory holds `node.json` (the Nacos channel and the project list) and
 `routes/<project>.json` (one ProjectConf wire document per project). This tool
@@ -147,23 +150,24 @@ def load_node(node_dir: pathlib.Path) -> dict:
     route_prefix = require_string(node, "routeDataIdPrefix", label)
     if not route_prefix.endswith("."):
         fail(f"{label}: 'routeDataIdPrefix' must end with '.'")
-    # The console's IDC workflow owns its standard Data IDs: it rewrites every
-    # per-cluster project list from its own tables and shares one route Data ID
-    # per project across clusters. A node published by this tool must stay out
-    # of both, or the next console publish overwrites its configuration.
+    # The management console's IDC domain workflow owns its standard Data IDs: it
+    # rewrites every per-cluster project list from its own tables and shares one
+    # route Data ID per project across clusters. A node published by this tool
+    # must stay out of both, or the next publish of that workflow overwrites its
+    # configuration.
     if group == IDC_CONSOLE_GROUP:
         if IDC_CONSOLE_PROJECTS_DATA_ID.match(projects_data_id):
             fail(
-                f"{label}: 'projectsDataId' {projects_data_id!r} is the IDC console's per-cluster "
-                f"list; the console rewrites it from its own domain table and would drop these "
-                f"projects. Use a node-level Data ID such as "
-                f"'ploto.unified-access.idc.node.{name}.projects'."
+                f"{label}: 'projectsDataId' {projects_data_id!r} is a per-cluster list of the "
+                f"management console's IDC domain workflow; that workflow rewrites the list from "
+                f"its own domain table and would drop these projects. Use a node-level Data ID "
+                f"such as 'ploto.unified-access.idc.node.{name}.projects'."
             )
         if route_prefix == IDC_CONSOLE_ROUTE_PREFIX:
             fail(
-                f"{label}: 'routeDataIdPrefix' {route_prefix!r} is shared with every IDC console "
-                f"domain; a console domain with the same project name would overwrite these "
-                f"routes. Use a node-level prefix such as "
+                f"{label}: 'routeDataIdPrefix' {route_prefix!r} is shared by every domain of the "
+                f"management console's IDC domain workflow; a domain with the same project name "
+                f"would overwrite these routes. Use a node-level prefix such as "
                 f"'ploto.unified-access.idc.node.{name}.route.'."
             )
     projects = node.get("projects")

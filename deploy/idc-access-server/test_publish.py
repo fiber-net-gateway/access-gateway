@@ -143,16 +143,18 @@ class NodeLoadingTest(unittest.TestCase):
 
     def test_console_per_cluster_list_is_rejected(self):
         self.write_node(["alpha"], projectsDataId="ploto.unified-access.idc.cluster1.projects")
-        with self.assertRaisesRegex(publish.PublishError, "rewrites it"):
+        with self.assertRaisesRegex(publish.PublishError, "rewrites the list"):
             publish.load_node(self.root)
 
     def test_console_route_prefix_is_rejected(self):
         self.write_node(["alpha"], routeDataIdPrefix="ploto.unified-access.idc.route.")
-        with self.assertRaisesRegex(publish.PublishError, "shared with every IDC console domain"):
+        with self.assertRaisesRegex(
+            publish.PublishError, "shared by every domain of the management console"
+        ):
             publish.load_node(self.root)
 
     def test_console_names_are_allowed_outside_the_console_group(self):
-        # Another group is never written by the console workflow.
+        # Another group is never written by that workflow.
         self.write_node(
             ["alpha"],
             group="ACCESS-NODES",
