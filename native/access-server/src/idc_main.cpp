@@ -11,6 +11,7 @@
 // 每集群订阅通道由 env 配置（ACCESS_SERVER_PROJECTS_DATA_ID / ACCESS_SERVER_ROUTE_DATA_ID_PREFIX）。
 
 #include "observability/AccessLogChannel.h"
+#include "observability/AccessProcessLogging.h"
 #include "observability/AccessServerLogCategories.h"
 #include "runtime/AccessBossChannel.h"
 #include "runtime/AccessProcessArguments.h"
@@ -30,7 +31,6 @@
 #include <vector>
 
 #include <cerrno>
-#include <fcntl.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -111,97 +111,6 @@ bool idc_listener_policy_valid(const fiber::access_server::AccessServerConfig &c
         return false;
     }
     return true;
-}
-
-struct AccessLoggingConfig {
-    fiber::log::LogConfig config;
-    fiber::log::AppenderId primary_appender = fiber::log::kInvalidAppenderId;
-    fiber::log::AppenderId access_appender = fiber::log::kInvalidAppenderId;
-};
-
-// A FileAppender open failure aborts LoggerManager::initialize (fatal), but the
-// gateway must tolerate an unusable access-log directory: probe the path with
-// the appender's own open flags first and simply disable the access log.
-bool access_log_path_writable(const std::string &path) {
-    const int descriptor = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
-    if (descriptor < 0) {
-        std::cerr << "access log disabled; cannot open " << path << ": errno=" << errno << '\n';
-        return false;
-    }
-    (void) ::close(descriptor);
-    return true;
-}
-
-fiber::log::LogConfigResult<AccessLoggingConfig> make_log_config(std::string_view access_log_directory) {
-    fiber::log::LogConfigBuilder builder;
-    auto console = builder.add_console_appender({
-            .name = "idc_access_server_stderr",
-            .stream = fiber::log::ConsoleStream::Stderr,
-    });
-    if (!console) {
-        return std::unexpected(std::move(console.error()));
-    }
-    auto queue = builder.set_async_options({
-            .backlog_capacity = fiber::log::kDefaultLogBacklogCapacity,
-            .full_policy = fiber::log::LogQueueFullPolicy::DropNewest,
-    });
-    if (!queue) {
-        return std::unexpected(std::move(queue.error()));
-    }
-    auto root = builder.set_root_logger(
-            {
-                    .level = fiber::log::LogLevel::Info,
-            },
-            {*console});
-    if (!root) {
-        return std::unexpected(std::move(root.error()));
-    }
-    fiber::log::AppenderId access_appender = fiber::log::kInvalidAppenderId;
-    if (!access_log_directory.empty()) {
-        std::string path{access_log_directory};
-        if (!path.ends_with('/')) {
-            path.push_back('/');
-        }
-        path.append("access.log");
-        if (access_log_path_writable(path)) {
-            auto file = builder.add_file_appender({
-                    .name = "idc_access_server_access_log",
-                    .path = std::move(path),
-                    .buffer_size = 63 << 10,
-                    .flush_interval = std::chrono::milliseconds(1000),
-                    .rotation =
-                            fiber::log::FileRotationOptions{
-                                    .max_file_size = 100ULL << 20,
-                                    .archive_name = "{base}.{utc}.{seq}",
-                                    .max_archives = 300,
-                            },
-                    .layout = fiber::log::FileAppenderLayout::MessageOnly,
-            });
-            if (!file) {
-                return std::unexpected(std::move(file.error()));
-            }
-            auto access_logger = builder.add_logger(
-                    {
-                            .name = "idc_access_server.access",
-                            .level = fiber::log::LogLevel::Info,
-                            .additive = false,
-                    },
-                    {*file});
-            if (!access_logger) {
-                return std::unexpected(std::move(access_logger.error()));
-            }
-            access_appender = *file;
-        }
-    }
-    auto config = builder.finish();
-    if (!config) {
-        return std::unexpected(std::move(config.error()));
-    }
-    return AccessLoggingConfig{
-            .config = std::move(*config),
-            .primary_appender = *console,
-            .access_appender = access_appender,
-    };
 }
 
 class LoggingShutdownGuard {
@@ -376,7 +285,12 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    auto log_config = make_log_config(config.access_log_directory());
+    auto log_config = fiber::access_server::make_access_process_logging_config(
+            {
+                    .console_appender = "idc_access_server_stderr",
+                    .access_appender = "idc_access_server_access_log",
+            },
+            config.access_log_directory());
     if (!log_config) {
         std::cerr << "failed to build idc-access-server logging configuration: " << log_config.error().message << '\n';
         return 1;

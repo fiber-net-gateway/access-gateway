@@ -9,6 +9,12 @@
 
 namespace fiber::access_server {
 
+// Logger that receives the pre-encoded access records. The process logging
+// configuration must bind the access file appender to exactly this name: a
+// differently named logger leaves access.log empty and sends the traffic
+// ledger to the root logger instead.
+inline constexpr std::string_view kAccessLogLoggerName = "access_server.access";
+
 // Process-wide emission point for the Java-compatible access log. Lines go
 // through Fiber's shared LogWorker pipeline onto a MessageOnly file appender;
 // there is no dedicated writer thread. The channel carries only the per-line

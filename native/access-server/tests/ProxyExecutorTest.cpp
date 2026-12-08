@@ -45,6 +45,7 @@
 #include "fiber/cat/CatClient.h"
 #include "fiber/cat/CatClientConfig.h"
 #include "observability/AccessLogChannel.h"
+#include "observability/AccessProcessLogging.h"
 #include "observability/AccessRequestTelemetry.h"
 #include "routing/AccessScriptCompiler.h"
 #include "routing/EdgeFunctionLibrary.h"
@@ -4608,40 +4609,20 @@ TEST(ProxyExecutorTest, WritesJavaCompatibleAccessLogLinesPerProxyAttempt) {
                 return;
             }
             directory_ = buffer.data();
-            fiber::log::LogConfigBuilder builder;
-            auto console = builder.add_console_appender({
-                    .name = "access_server_test_stderr",
-                    .stream = fiber::log::ConsoleStream::Stderr,
-            });
-            auto file = builder.add_file_appender({
-                    .name = "access_server_test_access_log",
-                    .path = directory_ + "/access.log",
-                    .buffer_size = 63 << 10,
-                    .flush_interval = std::chrono::milliseconds(1000),
-                    .rotation =
-                            fiber::log::FileRotationOptions{
-                                    .max_file_size = 100ULL << 20,
-                                    .archive_name = "{base}.{utc}.{seq}",
-                                    .max_archives = 300,
-                            },
-                    .layout = fiber::log::FileAppenderLayout::MessageOnly,
-            });
-            auto access_logger = builder.add_logger(
+            // The production builder shared by access-server and
+            // idc-access-server. It must bind the access file appender to the
+            // logger AccessLogChannel writes to: a differently named logger
+            // leaves this file empty and sends the ledger to the console.
+            auto logging = fiber::access_server::make_access_process_logging_config(
                     {
-                            .name = "access_server.access",
-                            .level = fiber::log::LogLevel::Info,
-                            .additive = false,
+                            .console_appender = "access_server_test_stderr",
+                            .access_appender = "access_server_test_access_log",
                     },
-                    {*file});
-            auto root = builder.set_root_logger({.level = fiber::log::LogLevel::Info}, {*console});
-            auto queue = builder.set_async_options({
-                    .full_policy = fiber::log::LogQueueFullPolicy::DropNewest,
-            });
-            auto config = builder.finish();
-            if (!console || !file || !access_logger || !root || !queue || !config) {
+                    directory_);
+            if (!logging) {
                 return;
             }
-            auto started = fiber::log::LoggerManager::global().initialize(std::move(*config));
+            auto started = fiber::log::LoggerManager::global().initialize(std::move(logging->config));
             if (!started) {
                 return;
             }

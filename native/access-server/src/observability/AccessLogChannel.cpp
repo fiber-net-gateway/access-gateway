@@ -21,7 +21,7 @@ namespace {
 // with additivity off keeps the line out of the root (console) appenders, and
 // the pinned Info level keeps any future diagnostic-level change from
 // silencing the ledger.
-DEFINE_LOGGER(LOG_ACCESS_LOG, "access_server.access");
+DEFINE_LOGGER(LOG_ACCESS_LOG, kAccessLogLoggerName);
 
 std::atomic<AccessLogChannel *> g_access_log_channel{nullptr};
 
