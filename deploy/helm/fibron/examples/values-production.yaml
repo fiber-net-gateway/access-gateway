@@ -68,7 +68,8 @@ accessServer:
       trustedProxyCidrs:
         - 10.0.0.0/8
     registration:
-      cluster: prod
+      # Defaults to networkEntry (prefixed with "<zone>-" when nacosContract.zone is set).
+      cluster: ''
       listener: plain
       usePodIpAsAdvertiseAddress: true
   activationEvidence:

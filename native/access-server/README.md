@@ -293,7 +293,10 @@ mTLS 客户端身份。每个 profile 使用独立的连接池 affinity，不会
 
 `ACCESS_SERVER_NETWORK_ENTRY` 必填：声明实例服务的入口网络（如 `internet`、`vdi`、`desktop`），
 缺失时进程拒绝启动。入口头合成分配失败时请求 fail-closed（断开连接），绝不带着可伪造的客户端
-值继续。
+值继续。未显式配置 `ACCESS_SERVER_CLUSTER` 时，实例向 Nacos 注册的 cluster 默认取
+`ACCESS_SERVER_NETWORK_ENTRY`；若同时配置了 `ACCESS_SERVER_ZONE`，则自动拼接为
+`<zone>-<cluster>`（例如 `sh-internet`）。显式设置 `ACCESS_SERVER_CLUSTER` 时优先使用显式值，
+同样受 `[A-Za-z0-9_-]` 与 255 字节上限约束。
 
 `trusted_proxy` 必须提供至少一个严格 IPv4/IPv6 CIDR；其他模式配置该列表会启动失败。非法、重复
 参数、空 hop、超过 32 hop 或 XFF/XFP 数量错位不会降级读取较低优先级 header，而是回退 socket

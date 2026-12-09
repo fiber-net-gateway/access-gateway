@@ -100,6 +100,7 @@ constexpr std::uint64_t kMaxUpstreamConnectTimeoutMillis = 60000;
 constexpr std::uint64_t kMaxHappyEyeballsDelayMillis = 2000;
 constexpr std::size_t kMinActivationTokenBytes = 32;
 constexpr std::size_t kMaxActivationTokenBytes = 512;
+constexpr std::size_t kMaxRegistrationClusterBytes = 255;
 
 struct Entry {
     std::string key;
@@ -141,6 +142,14 @@ bool is_header_token(std::string_view value) noexcept {
                character == '-' || character == '.' || character == '^' || character == '_' || character == '`' ||
                character == '|' || character == '~';
     });
+}
+
+bool valid_registration_cluster_name(std::string_view value) noexcept {
+    return !value.empty() && value.size() <= kMaxRegistrationClusterBytes &&
+           std::all_of(value.begin(), value.end(), [](const unsigned char character) {
+               return (character >= '0' && character <= '9') || (character >= 'A' && character <= 'Z') ||
+                      (character >= 'a' && character <= 'z') || character == '-' || character == '_';
+           });
 }
 
 std::expected<std::vector<Entry>, AccessServerConfigError> parse_entries(std::string_view input) {
@@ -889,15 +898,29 @@ AccessServerConfig::load_from_string(std::string_view input) {
         return std::unexpected(error(AccessServerConfigErrorCode::InvalidValue, 0, kServiceName,
                                      "service name must contain 1..1024 bytes"));
     }
-    if (registration_cluster_component.empty()) {
+    if (!service_discovery_options.zone.empty() && !valid_registration_cluster_name(service_discovery_options.zone)) {
+        return std::unexpected(error(AccessServerConfigErrorCode::InvalidValue, 0, kZone,
+                                     "zone must contain 1..255 bytes using [A-Za-z0-9_-]"));
+    }
+    const std::string_view cluster_component = !registration_cluster_component.empty()
+                                                       ? std::string_view(registration_cluster_component)
+                                                       : std::string_view(network_entry);
+    if (cluster_component.empty()) {
         instance_registration_options.cluster_name =
                 service_discovery_options.zone.empty() ? "DEFAULT" : service_discovery_options.zone;
     } else if (service_discovery_options.zone.empty()) {
-        instance_registration_options.cluster_name = std::move(registration_cluster_component);
+        instance_registration_options.cluster_name = std::string(cluster_component);
     } else {
         instance_registration_options.cluster_name = service_discovery_options.zone;
         instance_registration_options.cluster_name.push_back('-');
-        instance_registration_options.cluster_name.append(registration_cluster_component);
+        instance_registration_options.cluster_name.append(cluster_component);
+    }
+    if (!valid_registration_cluster_name(instance_registration_options.cluster_name)) {
+        return std::unexpected(
+                error(AccessServerConfigErrorCode::InvalidValue, 0, kCluster,
+                      "registration cluster must contain 1..255 bytes using [A-Za-z0-9_-] "
+                      "(set ACCESS_SERVER_CLUSTER explicitly if ACCESS_SERVER_NETWORK_ENTRY uses other token "
+                      "characters)"));
     }
     instance_registration_options.timeout = std::chrono::milliseconds(registration_timeout_millis);
     if (tls_enabled && plain_listen_enabled && conflicting_endpoints(plain_address, tls_address)) {
