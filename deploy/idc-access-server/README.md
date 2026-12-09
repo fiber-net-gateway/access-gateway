@@ -121,7 +121,7 @@ Nacos 不可达时启动失败。
 | `service` 路由    | `cluster` 写**逻辑集群名**：Nacos 集群名 `<zone>-<cluster>` 去掉 zone 之后的部分，例如 `zonea-default` 对应 `"default"`                                                    |
 | `proxy_headers`   | 默认上游 Host 是实例地址。要透传客户端 Host（等价 nginx `$host`）用 `${strings.split(strings.toLower($header.host), ':')[0]}`；模板方言是 `strings.*` 函数，不支持方法调用 |
 | `Accept-Encoding` | `"Accept-Encoding": ""` 会让上游收不到该头（等价 nginx `proxy_set_header Accept-Encoding ''`），配合 `"gzip": true` 由网关压缩                                             |
-| `flush`           | 流式响应必须 `"flush": true`，否则响应会攒到结束才下发                                                                                                                     |
+| `flush`           | 流式响应要开 `"flush": true`，否则响应分块会被聚合，可能要到结束才下发。上游响应头 `X-Accel-Buffering` 按响应覆盖：`no` 实时下发，`yes` 恢复聚合                           |
 | `timeout`         | 默认 60 秒（等首个响应字节），长请求要显式调大                                                                                                                             |
 | 文件一致性        | `node.json` 列出的 project 必须有路由文件，路由文件也必须被列出                                                                                                            |
 
