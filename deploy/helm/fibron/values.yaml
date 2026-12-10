@@ -193,7 +193,10 @@ accessServer:
 
     registration:
       serviceName: unified-access-server
-      cluster: prod
+      # Leave empty to default to accessServer.config.networkEntry (prefixed with
+      # "<nacosContract.zone>-" when zone is set, e.g. "sh-internet"). Set explicitly
+      # only to override the derived registration cluster.
+      cluster: ''
       # "plain" or "tls" (must match an enabled listener).
       listener: plain
       timeoutMillis: 10000

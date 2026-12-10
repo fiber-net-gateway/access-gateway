@@ -97,6 +97,86 @@ TEST(AccessServerConfigTest, LoadsBoundedNacosInstanceRegistrationSettings) {
     EXPECT_EQ(config->registration_listener(), AccessRegistrationListener::Tls);
 }
 
+TEST(AccessServerConfigTest, DerivesNacosRegistrationClusterFromNetworkEntryAndZone) {
+    auto entry_only = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                           "ACCESS_SERVER_NETWORK_ENTRY=internet\n");
+    ASSERT_TRUE(entry_only) << entry_only.error().detail;
+    EXPECT_EQ(entry_only->instance_registration_options().cluster_name, "internet");
+
+    auto zone_and_entry = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                               "ACCESS_SERVER_ZONE=sh\n"
+                                                               "ACCESS_SERVER_NETWORK_ENTRY=vdi\n");
+    ASSERT_TRUE(zone_and_entry) << zone_and_entry.error().detail;
+    EXPECT_EQ(zone_and_entry->instance_registration_options().cluster_name, "sh-vdi");
+
+    auto empty_cluster_override = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                                       "ACCESS_SERVER_ZONE=sh\n"
+                                                                       "ACCESS_SERVER_NETWORK_ENTRY=desktop\n"
+                                                                       "ACCESS_SERVER_CLUSTER=\n");
+    ASSERT_TRUE(empty_cluster_override) << empty_cluster_override.error().detail;
+    EXPECT_EQ(empty_cluster_override->instance_registration_options().cluster_name, "sh-desktop");
+
+    auto explicit_override_with_zone = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                                            "ACCESS_SERVER_ZONE=sh\n"
+                                                                            "ACCESS_SERVER_NETWORK_ENTRY=internet\n"
+                                                                            "ACCESS_SERVER_CLUSTER=blue\n");
+    ASSERT_TRUE(explicit_override_with_zone) << explicit_override_with_zone.error().detail;
+    EXPECT_EQ(explicit_override_with_zone->instance_registration_options().cluster_name, "sh-blue");
+
+    auto explicit_override_no_zone = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                                          "ACCESS_SERVER_NETWORK_ENTRY=internet\n"
+                                                                          "ACCESS_SERVER_CLUSTER=blue\n");
+    ASSERT_TRUE(explicit_override_no_zone) << explicit_override_no_zone.error().detail;
+    EXPECT_EQ(explicit_override_no_zone->instance_registration_options().cluster_name, "blue");
+
+    auto zone_without_entry = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                                   "ACCESS_SERVER_ZONE=sh\n");
+    ASSERT_TRUE(zone_without_entry) << zone_without_entry.error().detail;
+    EXPECT_EQ(zone_without_entry->instance_registration_options().cluster_name, "sh");
+}
+
+TEST(AccessServerConfigTest, ValidatesNacosRegistrationZoneAndClusterCharacters) {
+    auto bad_zone = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                         "ACCESS_SERVER_ZONE=sh/1\n"
+                                                         "ACCESS_SERVER_NETWORK_ENTRY=internet\n");
+    ASSERT_FALSE(bad_zone);
+    EXPECT_EQ(bad_zone.error().code, AccessServerConfigErrorCode::InvalidValue);
+    EXPECT_EQ(bad_zone.error().key, "ACCESS_SERVER_ZONE");
+
+    auto bad_cluster = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                            "ACCESS_SERVER_NETWORK_ENTRY=internet\n"
+                                                            "ACCESS_SERVER_CLUSTER=bad/cluster\n");
+    ASSERT_FALSE(bad_cluster);
+    EXPECT_EQ(bad_cluster.error().code, AccessServerConfigErrorCode::InvalidValue);
+    EXPECT_EQ(bad_cluster.error().key, "ACCESS_SERVER_CLUSTER");
+
+    // Dots are valid HTTP header tokens (for X-Entry) but rejected as derived Nacos
+    // cluster names unless ACCESS_SERVER_CLUSTER overrides the cluster explicitly.
+    auto token_entry_without_override = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                                             "ACCESS_SERVER_NETWORK_ENTRY=edge.v1\n");
+    ASSERT_FALSE(token_entry_without_override);
+    EXPECT_EQ(token_entry_without_override.error().code, AccessServerConfigErrorCode::InvalidValue);
+    EXPECT_EQ(token_entry_without_override.error().key, "ACCESS_SERVER_CLUSTER");
+
+    auto token_entry_with_override = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                                          "ACCESS_SERVER_ZONE=sh\n"
+                                                                          "ACCESS_SERVER_NETWORK_ENTRY=edge.v1\n"
+                                                                          "ACCESS_SERVER_CLUSTER=edge-v1\n");
+    ASSERT_TRUE(token_entry_with_override) << token_entry_with_override.error().detail;
+    EXPECT_EQ(token_entry_with_override->network_entry(), "edge.v1");
+    EXPECT_EQ(token_entry_with_override->instance_registration_options().cluster_name, "sh-edge-v1");
+
+    std::string oversized_combined = "NACOS_SERVER_ADDRESSES=127.0.0.1\nACCESS_SERVER_ZONE=";
+    oversized_combined.append(200, 'z');
+    oversized_combined.append("\nACCESS_SERVER_NETWORK_ENTRY=");
+    oversized_combined.append(60, 'e');
+    oversized_combined.push_back('\n');
+    auto too_long = AccessServerConfig::load_from_string(oversized_combined);
+    ASSERT_FALSE(too_long);
+    EXPECT_EQ(too_long.error().code, AccessServerConfigErrorCode::InvalidValue);
+    EXPECT_EQ(too_long.error().key, "ACCESS_SERVER_CLUSTER");
+}
+
 TEST(AccessServerConfigTest, LoadsBoundedDnsOverrideWithoutSystemFileIo) {
     auto config = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
                                                        "ACCESS_SERVER_DNS_MODE=override\n"

@@ -33,7 +33,8 @@ accessServer:
     upstreamTls:
       mode: system_ca
     registration:
-      cluster: eval
+      # Defaults to networkEntry (prefixed with "<zone>-" when nacosContract.zone is set).
+      cluster: ''
   service:
     type: ClusterIP
     http3Mode: combined
