@@ -418,7 +418,8 @@ the process-level CA file still requires a rolling restart.
 - `rewrite` produces the path; an empty result becomes `/`, then the original query is appended;
 - the downstream body streams upstream and never passes through the Console/control plane;
 - `proxy_headers` overrides or suppresses a same-name inbound header; an empty template writes nothing;
-- fixed hop-by-hop/framing headers and inbound `Host` are not copied directly; target authority supplies Host;
+- fixed hop-by-hop/framing headers and inbound `Host` are not copied directly; target authority supplies Host,
+  and `Host: "${$req.host}"` forwards the visited domain (see section 10);
 - access-server finally forces `x-ploto-source-app` to `<project>.unifiedAccess`;
 - upstream status is preserved and response hop-by-hop fields are filtered;
 - `response_headers` can override ordinary upstream fields; explicit Location/Refresh disables auto-rewrite;
@@ -520,12 +521,23 @@ $cookie.<normalized-cookie-name>
 $context.<context-name>
 
 $req.uri        $req.method      $req.path       $req.query
+$req.host
 $conn.remote_addr  $conn.remote_port  $conn.http_version  $conn.scheme  $conn.tls
 ```
 
 `$header`, `$cookie`, and `$context` fold ASCII case and normalize `-` with `_`. For example,
 `$header.x_forwarded_for` reads `X-Forwarded-For`. Query or cookie names that are not valid identifiers
 must use `req.getQuery("...")` or `req.getCookie("...")`.
+
+`$req.host` is the nginx `$host` equivalent: the request `Host` with ASCII letters lower-cased, the `:port`
+removed, and one trailing `.` dropped, so `API.Example.COM:8080` yields `api.example.com`. When the
+upstream selects an environment by Host suffix, forward the visited domain with the `proxy_headers` entry
+`Host: "${$req.host}"`, not `${$header.host}`: that is the raw client value, and a port or upper-case
+letters in it can select another environment. When the request has no `Host`, or its port is not a decimal
+number in 0–65535, or it contains characters outside a reg-name / IP-literal, `$req.host` is an empty
+string, the header is not written, and the upstream `Host` falls back to the target authority.
+`$req.host` is native-only; environments whose configuration is compiled or validated by the Java engine
+cannot use it.
 
 Conditions and templates expose the synchronous standard library and synchronous request metadata only.
 `resp.*` is unavailable, and async body functions are rejected. See the script language and API reference

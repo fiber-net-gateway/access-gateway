@@ -1466,6 +1466,7 @@ declare const $req: {
     method: string;
     path: string;
     query: string;
+    host: string;
 };
 
 declare const $conn: {
@@ -1481,7 +1482,10 @@ Resolution rules:
 
 - `$path.name` must name a current Path capture or configuration compilation fails; an unbound runtime value
   is null;
-- `$req` allows only `uri/method/path/query`, and `$conn` only the five fields above. Unknown fields fail;
+- `$req` allows only `uri/method/path/query/host`, and `$conn` only the five fields above. Unknown fields fail;
+- `$req.host` is the normalized request Host (ASCII lower case, no port, one trailing `.` removed, IP-literal
+  brackets kept) with nginx `$host` semantics. It is an empty string, not null, when the request has no
+  `Host` or the value is invalid. The constant is native-only;
 - `$query.key` and `$context.key` accept any valid script identifier and return null when absent;
 - `$header/$cookie/$context` names are ASCII case-insensitive with `-` and `_` normalized;
 - a key after `.` must be an identifier; use `req.get*` for special names;

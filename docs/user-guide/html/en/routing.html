@@ -807,7 +807,8 @@ timeout: 20s
   </li>
   <li>
     fixed hop-by-hop/framing headers and inbound <code>Host</code> are not copied directly; target
-    authority supplies Host;
+    authority supplies Host, and <code>Host: &quot;${$req.host}&quot;</code> forwards the visited
+    domain (see section 10);
   </li>
   <li>
     access-server finally forces <code>x-ploto-source-app</code> to
@@ -972,6 +973,7 @@ $cookie.&lt;normalized-cookie-name&gt;
 $context.&lt;context-name&gt;
 
 $req.uri        $req.method      $req.path       $req.query
+$req.host
 $conn.remote_addr  $conn.remote_port  $conn.http_version  $conn.scheme  $conn.tls
 </code></pre>
 <p>
@@ -980,6 +982,19 @@ $conn.remote_addr  $conn.remote_port  $conn.http_version  $conn.scheme  $conn.tl
   <code>$header.x_forwarded_for</code> reads <code>X-Forwarded-For</code>. Query or cookie names
   that are not valid identifiers must use <code>req.getQuery(&quot;...&quot;)</code> or
   <code>req.getCookie(&quot;...&quot;)</code>.
+</p>
+<p>
+  <code>$req.host</code> is the nginx <code>$host</code> equivalent: the request
+  <code>Host</code> with ASCII letters lower-cased, the <code>:port</code> removed, and one trailing
+  <code>.</code> dropped, so <code>API.Example.COM:8080</code> yields <code>api.example.com</code>.
+  When the upstream selects an environment by Host suffix, forward the visited domain with the
+  <code>proxy_headers</code> entry <code>Host: &quot;${$req.host}&quot;</code>, not
+  <code>${$header.host}</code>: that is the raw client value, and a port or upper-case letters in it
+  can select another environment. When the request has no <code>Host</code>, or its port is not a
+  decimal number in 0–65535, or it contains characters outside a reg-name / IP-literal,
+  <code>$req.host</code> is an empty string, the header is not written, and the upstream
+  <code>Host</code> falls back to the target authority. <code>$req.host</code> is native-only;
+  environments whose configuration is compiled or validated by the Java engine cannot use it.
 </p>
 <p>
   Conditions and templates expose the synchronous standard library and synchronous request metadata

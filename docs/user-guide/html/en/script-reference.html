@@ -2522,6 +2522,7 @@ declare const $req: {
     method: string;
     path: string;
     query: string;
+    host: string;
 };
 
 declare const $conn: {
@@ -2539,8 +2540,14 @@ declare const $conn: {
     unbound runtime value is null;
   </li>
   <li>
-    <code>$req</code> allows only <code>uri/method/path/query</code>, and <code>$conn</code> only
-    the five fields above. Unknown fields fail;
+    <code>$req</code> allows only <code>uri/method/path/query/host</code>, and
+    <code>$conn</code> only the five fields above. Unknown fields fail;
+  </li>
+  <li>
+    <code>$req.host</code> is the normalized request Host (ASCII lower case, no port, one trailing
+    <code>.</code> removed, IP-literal brackets kept) with nginx <code>$host</code> semantics. It is
+    an empty string, not null, when the request has no <code>Host</code> or the value is invalid.
+    The constant is native-only;
   </li>
   <li>
     <code>$query.key</code> and <code>$context.key</code> accept any valid script identifier and

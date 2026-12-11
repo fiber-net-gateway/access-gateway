@@ -393,7 +393,8 @@ Native Validator 必须禁止发布。Console 的 rnacos readback 也不等于�
 - `rewrite` 只生成 path，结果为空时使用 `/`，原 query 随后拼回；
 - downstream request body 流式转发，不在 Console/control plane 中落地；
 - `proxy_headers` 先覆盖或抑制同名入站 header；空模板值不写该 header；
-- 固定 hop-by-hop、framing 和 inbound `Host` 不直接透传；upstream `Host` 由目标 authority 生成；
+- 固定 hop-by-hop、framing 和 inbound `Host` 不直接透传；upstream `Host` 由目标 authority 生成，需要转发
+  访问域名时配置 `Host: "${$req.host}"`（见第 10 节）；
 - `x-ploto-source-app` 最终由 access-server 强制设置为 `<project>.unifiedAccess`；
 - upstream status 原样返回；response hop-by-hop header 被过滤；
 - `response_headers` 可覆盖普通 upstream header；显式覆盖 `Location`/`Refresh` 时不再自动改写；
@@ -491,12 +492,20 @@ $cookie.<normalized-cookie-name>
 $context.<context-name>
 
 $req.uri        $req.method      $req.path       $req.query
+$req.host
 $conn.remote_addr  $conn.remote_port  $conn.http_version  $conn.scheme  $conn.tls
 ```
 
 `$header`、`$cookie` 和 `$context` 名称会执行 ASCII 小写折叠，并把 `-` 与 `_` 归一化。例如
 `$header.x_forwarded_for` 可读取 `X-Forwarded-For`。含空格、点号等不能写成标识符的 query/cookie key，
 使用 `req.getQuery("...")` 或 `req.getCookie("...")`。
+
+`$req.host` 等价于 nginx 的 `$host`：取自请求 `Host`，ASCII 字母转小写、去掉 `:port`、去掉一个末尾 `.`，
+`API.Example.COM:8080` 得到 `api.example.com`。upstream 按 Host 后缀选择环境时，用
+`proxy_headers` 的 `Host: "${$req.host}"` 转发访问域名，不要用 `${$header.host}`：后者是客户端原始值，
+带端口或含大写字母时可能被归到别的环境。请求没有 `Host`，或其端口不是 0–65535 的十进制数字，或含有
+reg-name / IP-literal 之外的字符时，`$req.host` 是空字符串，该 header 不写，upstream `Host` 回落为
+目标 authority。`$req.host` 是 native-only 常量，由 Java 引擎编译或校验配置的环境不能使用。
 
 condition/template 只开放同步标准库和同步 request metadata 函数；`resp.*` 不可用，读取 body 的异步
 `req.*` 会被编译器拒绝。完整语法和函数列表见“脚本语法、标准库与 HTTP API 参考”。

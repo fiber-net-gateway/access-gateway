@@ -771,7 +771,8 @@ timeout: 20s
   <li><code>proxy_headers</code> 先覆盖或抑制同名入站 header；空模板值不写该 header；</li>
   <li>
     固定 hop-by-hop、framing 和 inbound <code>Host</code> 不直接透传；upstream
-    <code>Host</code> 由目标 authority 生成；
+    <code>Host</code> 由目标 authority 生成，需要转发 访问域名时配置
+    <code>Host: &quot;${$req.host}&quot;</code>（见第 10 节）；
   </li>
   <li>
     <code>x-ploto-source-app</code> 最终由 access-server 强制设置为
@@ -940,6 +941,7 @@ $cookie.&lt;normalized-cookie-name&gt;
 $context.&lt;context-name&gt;
 
 $req.uri        $req.method      $req.path       $req.query
+$req.host
 $conn.remote_addr  $conn.remote_port  $conn.http_version  $conn.scheme  $conn.tls
 </code></pre>
 <p>
@@ -948,6 +950,18 @@ $conn.remote_addr  $conn.remote_port  $conn.http_version  $conn.scheme  $conn.tl
   <code>$header.x_forwarded_for</code> 可读取
   <code>X-Forwarded-For</code>。含空格、点号等不能写成标识符的 query/cookie key， 使用
   <code>req.getQuery(&quot;...&quot;)</code> 或 <code>req.getCookie(&quot;...&quot;)</code>。
+</p>
+<p>
+  <code>$req.host</code> 等价于 nginx 的 <code>$host</code>：取自请求 <code>Host</code>，ASCII
+  字母转小写、去掉 <code>:port</code>、去掉一个末尾 <code>.</code>，
+  <code>API.Example.COM:8080</code> 得到 <code>api.example.com</code>。upstream 按 Host
+  后缀选择环境时，用 <code>proxy_headers</code> 的
+  <code>Host: &quot;${$req.host}&quot;</code> 转发访问域名，不要用
+  <code>${$header.host}</code>：后者是客户端原始值，
+  带端口或含大写字母时可能被归到别的环境。请求没有 <code>Host</code>，或其端口不是 0–65535
+  的十进制数字，或含有 reg-name / IP-literal 之外的字符时，<code>$req.host</code> 是空字符串，该
+  header 不写，upstream <code>Host</code> 回落为 目标 authority。<code>$req.host</code> 是
+  native-only 常量，由 Java 引擎编译或校验配置的环境不能使用。
 </p>
 <p>
   condition/template 只开放同步标准库和同步 request metadata 函数；<code>resp.*</code> 不可用，读取

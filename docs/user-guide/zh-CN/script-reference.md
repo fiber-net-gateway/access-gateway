@@ -1428,6 +1428,7 @@ declare const $req: {
     method: string;
     path: string;
     query: string;
+    host: string;
 };
 
 declare const $conn: {
@@ -1442,7 +1443,9 @@ declare const $conn: {
 解析规则：
 
 - `$path.name` 必须是当前 Path 的 capture name，否则配置编译失败；运行时未绑定返回 null；
-- `$req` 只允许 `uri/method/path/query`，`$conn` 只允许上面五个字段，未知字段是配置错误；
+- `$req` 只允许 `uri/method/path/query/host`，`$conn` 只允许上面五个字段，未知字段是配置错误；
+- `$req.host` 是规范化后的请求 Host（ASCII 转小写、去端口、去一个末尾 `.`，保留 IP-literal 方括号），
+  语义同 nginx `$host`；请求没有 `Host` 或其值不合法时是空字符串，不是 null；该常量 native-only；
 - `$query.key` 和 `$context.key` 可为任意合法 script identifier，不存在返回 null；
 - `$header/$cookie/$context` 名称 ASCII case-insensitive，`-` 与 `_` 归一化；
 - dot 后必须是合法 identifier；特殊 key 使用 `req.getQuery/getCookie/getHeader`；

@@ -2372,6 +2372,7 @@ declare const $req: {
     method: string;
     path: string;
     query: string;
+    host: string;
 };
 
 declare const $conn: {
@@ -2389,8 +2390,13 @@ declare const $conn: {
     null；
   </li>
   <li>
-    <code>$req</code> 只允许 <code>uri/method/path/query</code>，<code>$conn</code>
+    <code>$req</code> 只允许 <code>uri/method/path/query/host</code>，<code>$conn</code>
     只允许上面五个字段，未知字段是配置错误；
+  </li>
+  <li>
+    <code>$req.host</code> 是规范化后的请求 Host（ASCII 转小写、去端口、去一个末尾
+    <code>.</code>，保留 IP-literal 方括号）， 语义同 nginx <code>$host</code>；请求没有
+    <code>Host</code> 或其值不合法时是空字符串，不是 null；该常量 native-only；
   </li>
   <li>
     <code>$query.key</code> 和 <code>$context.key</code> 可为任意合法 script identifier，不存在返回
