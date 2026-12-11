@@ -111,6 +111,7 @@ test('completes access-server functions and fixed request properties', () => {
     'method',
     'path',
     'query',
+    'host',
   ])
 
   const directiveState = EditorState.create({

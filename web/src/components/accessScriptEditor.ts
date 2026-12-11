@@ -94,7 +94,7 @@ const scriptFunctions = {
 } as const satisfies Record<string, readonly ScriptFunction[]>
 
 const constantProperties = {
-  $req: ['uri', 'method', 'path', 'query'],
+  $req: ['uri', 'method', 'path', 'query', 'host'],
   $conn: ['remote_addr', 'remote_port', 'http_version', 'scheme', 'tls'],
 } as const
 
