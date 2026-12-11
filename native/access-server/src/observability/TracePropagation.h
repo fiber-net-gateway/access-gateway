@@ -53,6 +53,13 @@ public:
         }
         return cat_context_->root_message_id.empty() ? cat_context_->message_id : cat_context_->root_message_id;
     }
+    // The root transaction's own message id: the inbound HI-SPAN-ID when the
+    // request continued a trace, otherwise the id minted for this request.
+    // Counterpart of the Java Trace.getCurrentRpcId(); the same value is sent
+    // upstream as HI-SPAN-ID-PARENT. Empty without a CAT transaction.
+    [[nodiscard]] std::string_view trace_message_id() const noexcept {
+        return cat_context_ ? cat_context_->message_id : std::string_view{};
+    }
     [[nodiscard]] std::string_view trace_parent() const noexcept override { return trace_parent_; }
     [[nodiscard]] std::optional<std::string_view> trace_context(std::string_view key) const noexcept {
         return trace_state_.get_context(key);

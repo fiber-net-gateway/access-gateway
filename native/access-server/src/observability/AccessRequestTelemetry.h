@@ -160,6 +160,7 @@ public:
     void finish_websocket_session(bool closed) noexcept { observability_.finish_websocket_session(closed); }
 
     [[nodiscard]] std::string_view trace_id() const noexcept { return trace_.trace_id(); }
+    [[nodiscard]] std::string_view trace_message_id() const noexcept { return trace_.trace_message_id(); }
     [[nodiscard]] std::string_view trace_parent() const noexcept { return trace_.trace_parent(); }
     [[nodiscard]] std::optional<std::string_view> trace_context(std::string_view key) const noexcept {
         return trace_.trace_context(key);

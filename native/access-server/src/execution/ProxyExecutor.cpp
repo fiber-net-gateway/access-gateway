@@ -499,6 +499,14 @@ void init_compat_access_log_request(CompatAccessLogRequest &state, http::HttpExc
         state.trace_id = std::string_view(state.generated_trace_id.data(), state.generated_trace_id.size());
     }
     state.hi_trace_id = exchange.header("HI-SPAN-ID");
+    if (state.hi_trace_id.empty()) {
+        // Java proxy0 logs tx.getTrace().getCurrentRpcId(): the trace's rpc id is
+        // the inbound HI-SPAN-ID or, when absent, the message id minted for this
+        // request — the value sent upstream as HI-SPAN-ID-PARENT. Java's Noop
+        // placeholder ("1" without CAT or for an unsampled traceparent) is
+        // deliberately not replicated: without a CAT transaction the column stays "-".
+        state.hi_trace_id = telemetry.trace_message_id();
+    }
     state.trace_parent = telemetry.trace_parent();
     state.client_ip = exchange.header(kRealIpHeader);
     if (state.client_ip.empty()) {

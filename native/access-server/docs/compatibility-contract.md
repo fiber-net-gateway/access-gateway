@@ -730,7 +730,10 @@ listener。订阅暂态失败采用封顶指数退避，非法首值被记录为
   开始；响应头到达即定格 httpCode 与 responseMillis，之后的 body/tunnel 失败不回改该行；
   未收到响应头的失败以 `001` 提交。connectNano 为新连接建连耗时（µs×1000，用户决策的
   纳秒等价）或复用连接的负已服务请求数；traceId 取入站 `X-B3-TraceId`，缺失时生成 16 位
-  小写 hex 且不改写入站请求头；网关名列（第 3 列）为 `access-server-` 拼接 network entry；
+  小写 hex 且不改写入站请求头；hiTraceId 对应 Java `Trace.getCurrentRpcId()`，取入站
+  `HI-SPAN-ID`，缺失时取根事务的 message id（即发往 upstream 的 `HI-SPAN-ID-PARENT`）；Java
+  在 Noop 事务下记的占位值 `1`（CAT 未启用或入站 traceparent 未采样）不复刻，无 CAT 事务时
+  该列为 `-`；网关名列（第 3 列）为 `access-server-` 拼接 network entry；
   appName 为 provider 名——discovery 路由为服务名，静态 addresses 路由为 `<project>.ups`
   （与 CAT `Access.Provider` 事务名、metrics app 标签同一身份，具体地址在 backendIp 列与
   CAT `upstream` 数据标签）；receivedPath 不含

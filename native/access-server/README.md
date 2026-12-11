@@ -310,8 +310,9 @@ backendIp、forwardUri、httpCode、connectNano、responseMillis）。时间戳�
 connectNano 为新建连接的建连耗时（微秒 ×1000）或复用连接的负已服务请求数，responseMillis
 在响应头到达时定格；body 或隧道阶段之后的失败不回改已提交的行。receivedPath 不含 query，
 内容不做转义、截断或采样；路由解析失败等未产生可用 upstream plan 的请求不输出行，
-Response 直出路由同样不输出（与 Java ServiceExchange 一致）。网关名固定为
-`access-server-` 拼接 `ACCESS_SERVER_NETWORK_ENTRY` 的值。
+Response 直出路由同样不输出（与 Java ServiceExchange 一致）。traceId 取入站 `X-B3-TraceId`，
+缺失时生成 16 位小写 hex；hiTraceId 取入站 `HI-SPAN-ID`，缺失时取根事务的 message id，CAT
+未启用时为 `-`。网关名固定为 `access-server-` 拼接 `ACCESS_SERVER_NETWORK_ENTRY` 的值。
 
 日志经 Fiber 共享日志管线（LogWorker）异步落盘，无独立写线程：`ACCESS_SERVER_ACCESS_LOG_DIR`
 （默认 `/data/logs/ploto-server`）必须存在且可写，目录留空则完全关闭 access log；启动时打开

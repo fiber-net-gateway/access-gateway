@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -4655,7 +4656,8 @@ TEST(ProxyExecutorTest, AppliesConfiguredWebSocketTunnelTimeout) {
 // through the executor must emit one ploto.ACCESS_LOG line per attempt with the
 // ServiceExchange field semantics (inbound trace headers, X-Real-IP client,
 // path without query, response-head status, reused-connection negative
-// connect count).
+// connect count) and the hiTraceId rule of Java Trace.getCurrentRpcId(): the
+// inbound HI-SPAN-ID, or the message id minted for the request when absent.
 TEST(ProxyExecutorTest, WritesJavaCompatibleAccessLogLinesPerProxyAttempt) {
     // Mirrors the production logging setup: access lines ride the shared
     // LogWorker pipeline onto a MessageOnly file appender behind a dedicated
@@ -4729,7 +4731,46 @@ TEST(ProxyExecutorTest, WritesJavaCompatibleAccessLogLinesPerProxyAttempt) {
     fiber::event::EventLoopGroup group(1);
     fiber::http::StealableHttp1ConnectionPoolSet pool(group);
     ASSERT_TRUE(pool.init());
+
+    // A running CAT client: the hiTraceId fallback is the root transaction's
+    // message id, which only exists with a CAT transaction.
+    fiber::cat::CatClientConfigParams cat_params{
+            .app_key = "access-server-test",
+            .hostname = "test-host",
+            .ip = "127.0.0.1",
+            .thread_group_name = "test",
+            .thread_id = "0",
+            .thread_name = "worker",
+            .bootstrap_collectors =
+                    {
+                            fiber::net::SocketAddress(fiber::net::IpAddress::loopback_v4(), 1),
+                    },
+    };
+    auto cat_config = fiber::cat::CatClientConfig::create(std::move(cat_params));
+    ASSERT_TRUE(cat_config);
+    fiber::cat::CatClientOptions cat_options;
+    cat_options.enable_heartbeat = false;
+    cat_options.enable_system_stats = false;
+    cat_options.collector_connect_timeout = 10ms;
+    cat_options.collector_write_timeout = 10ms;
+    cat_options.reconnect_initial_delay = 10ms;
+    cat_options.reconnect_max_delay = 10ms;
+    cat_options.shutdown_drain_timeout = 20ms;
+    cat_options.aggregation_flush_interval = 10ms;
+    auto created_cat_client =
+            fiber::cat::CatClient::create(group.at(0), std::move(*cat_config), std::move(cat_options));
+    ASSERT_TRUE(created_cat_client);
+    std::unique_ptr<fiber::cat::CatClient> cat_client = std::move(*created_cat_client);
+    std::promise<bool> cat_started_promise;
+    auto cat_started = cat_started_promise.get_future();
+
     group.start();
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        cat_started_promise.set_value(cat_client->start().has_value());
+        co_return;
+    });
+    ASSERT_EQ(cat_started.wait_for(2s), std::future_status::ready);
+    ASSERT_TRUE(cat_started.get());
 
     UpstreamState upstream_state;
     upstream_state.response = {.status = 200, .body = std::string("ok")};
@@ -4750,9 +4791,11 @@ TEST(ProxyExecutorTest, WritesJavaCompatibleAccessLogLinesPerProxyAttempt) {
     ASSERT_TRUE(published) << published.error().message;
     fiber::access_server::ProxyExecutor executor(pool);
 
-    // Two requests on one downstream connection: the second proxy attempt
-    // reuses the pooled upstream connection, so its connect field must be a
-    // negative served count.
+    // Three requests on one downstream connection, all recorded with CAT: the
+    // first continues an inbound span id, the second carries only the root id,
+    // the third no trace context. Every proxy attempt after the first reuses
+    // the pooled upstream connection, so its connect field must be a negative
+    // served count.
     std::string output;
     std::promise<void> request_promise;
     auto request_future = request_promise.get_future();
@@ -4765,19 +4808,47 @@ TEST(ProxyExecutorTest, WritesJavaCompatibleAccessLogLinesPerProxyAttempt) {
                            "\r\n"
                            "GET /proxy HTTP/1.1\r\n"
                            "Host: api.example.com\r\n"
+                           "HI-TRACE-ID: access-root-2\r\n"
+                           "\r\n"
+                           "GET /proxy HTTP/1.1\r\n"
+                           "Host: api.example.com\r\n"
                            "Connection: close\r\n"
                            "\r\n";
     fiber::async::spawn(group.at(0), [&]() {
-        return run_downstream(&group.at(0), &store, executor.adapter(), std::move(requests), &output, &request_promise);
+        return run_downstream(&group.at(0), &store, executor.adapter(), std::move(requests), &output, &request_promise,
+                              nullptr, false, cat_client.get());
     });
 
     ASSERT_EQ(request_future.wait_for(5s), std::future_status::ready);
-    ASSERT_EQ(upstream_state.requests.size(), 2U);
+
+    // A fourth request, served only once the connection above is done so the
+    // line order stays deterministic: a connection without a CAT client has
+    // nothing minted for it.
+    std::string output_without_cat;
+    std::promise<void> request_without_cat_promise;
+    auto request_without_cat_future = request_without_cat_promise.get_future();
+    std::string request_without_cat = "GET /proxy HTTP/1.1\r\n"
+                                      "Host: api.example.com\r\n"
+                                      "Connection: close\r\n"
+                                      "\r\n";
+    fiber::async::spawn(group.at(0), [&]() {
+        return run_downstream(&group.at(0), &store, executor.adapter(), std::move(request_without_cat),
+                              &output_without_cat, &request_without_cat_promise);
+    });
+    ASSERT_EQ(request_without_cat_future.wait_for(5s), std::future_status::ready);
+    ASSERT_EQ(upstream_state.requests.size(), 4U);
 
     std::promise<void> shutdown_promise;
     auto shutdown_future = shutdown_promise.get_future();
     fiber::async::spawn(group.at(0), [&]() { return shutdown(&pool, &server, &shutdown_promise); });
     ASSERT_EQ(shutdown_future.wait_for(2s), std::future_status::ready);
+    std::promise<void> cat_shutdown_promise;
+    auto cat_shutdown = cat_shutdown_promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        co_await cat_client->shutdown();
+        cat_shutdown_promise.set_value();
+    });
+    ASSERT_EQ(cat_shutdown.wait_for(2s), std::future_status::ready);
     group.stop();
     group.join();
 
@@ -4795,7 +4866,8 @@ TEST(ProxyExecutorTest, WritesJavaCompatibleAccessLogLinesPerProxyAttempt) {
         lines.push_back(content.substr(position, newline - position));
         position = newline + 1;
     }
-    ASSERT_EQ(lines.size(), 2u) << content;
+    // One line per proxy attempt: three recorded with CAT, one without.
+    ASSERT_EQ(lines.size(), 4u) << content;
 
     const auto columns = [](const std::string &line) {
         std::vector<std::string> fields;
@@ -4812,12 +4884,37 @@ TEST(ProxyExecutorTest, WritesJavaCompatibleAccessLogLinesPerProxyAttempt) {
     // 20 columns: timestamp, log header, then the 18 Java fields.
     const std::vector<std::string> first = columns(lines[0]);
     const std::vector<std::string> second = columns(lines[1]);
-    ASSERT_EQ(first.size(), 20u) << lines[0];
-    ASSERT_EQ(second.size(), 20u) << lines[1];
+    const std::vector<std::string> third = columns(lines[2]);
+    const std::vector<std::string> fourth = columns(lines[3]);
+    for (const std::string &line: lines) {
+        ASSERT_EQ(columns(line).size(), 20u) << line;
+    }
+
+    // Case-insensitive header lookup inside one HTTP/1.1 response head.
+    const auto lowercase = [](std::string text) {
+        std::transform(text.begin(), text.end(), text.begin(),
+                       [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+        return text;
+    };
+    const auto response_header = [&lowercase](std::string_view response, std::string_view name) {
+        const std::string head = lowercase(std::string(response.substr(0, response.find("\r\n\r\n"))));
+        const std::string needle = "\r\n" + lowercase(std::string(name)) + ":";
+        const std::size_t at = head.find(needle);
+        if (at == std::string::npos) {
+            return std::string();
+        }
+        std::size_t value = at + needle.size();
+        while (value < response.size() && response[value] == ' ') {
+            ++value;
+        }
+        const std::size_t end = response.find("\r\n", value);
+        return std::string(response.substr(value, end == std::string_view::npos ? end : end - value));
+    };
 
     EXPECT_EQ(first[1], "[INFO ploto.ACCESS_LOG] - -");
     EXPECT_EQ(first[2], "access-server-test-entry");
     EXPECT_EQ(first[3], "3f2a1c9d0b7e4f5a");
+    // Java Trace.getCurrentRpcId(): an inbound HI-SPAN-ID is logged as is.
     EXPECT_EQ(first[4], "access-span-1");
     EXPECT_EQ(first[5], "00-11111111111111111111111111111111-2222222222222222-01");
     EXPECT_EQ(first[6], "GET");
@@ -4840,23 +4937,52 @@ TEST(ProxyExecutorTest, WritesJavaCompatibleAccessLogLinesPerProxyAttempt) {
     EXPECT_GE(first_connect, 0);
     EXPECT_GE(std::stoll(first[19]), 0);
 
-    // The second request had no trace or real-IP headers: the B3 trace id is a
-    // generated 16-char lowercase hex value and the client falls back to the
-    // transport's peer address (the recording transport reports the
-    // unspecified address); the reused upstream connection reports a negative
-    // served count.
+    // Only the root id came inbound: the logged hiTraceId is the message id
+    // minted for this request — a child of the root, equal to the parent span
+    // id the upstream received — not the root id itself.
     EXPECT_EQ(second[2], "access-server-test-entry");
-    EXPECT_EQ(second[3].size(), 16u);
-    EXPECT_TRUE(std::all_of(second[3].begin(), second[3].end(), [](char character) {
-        return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
-    })) << second[3];
-    EXPECT_EQ(second[6], "GET");
-    EXPECT_EQ(second[7], "api.example.com");
-    EXPECT_FALSE(second[8].empty());
-    EXPECT_EQ(second[9], "/proxy");
+    EXPECT_EQ(upstream_state.requests[1].trace_id, "access-root-2");
+    EXPECT_FALSE(second[4].empty());
+    EXPECT_NE(second[4], "-");
+    EXPECT_NE(second[4], "access-root-2");
+    EXPECT_EQ(second[4], upstream_state.requests[1].parent_span_id);
     EXPECT_EQ(second[17], "200");
     EXPECT_LT(std::stoll(second[18]), 0) << second[18];
-    EXPECT_GE(std::stoll(second[19]), 0);
+
+    // The third request had no trace or real-IP headers: the B3 trace id is a
+    // generated 16-char lowercase hex value, the hiTraceId is the message id
+    // of a new tree — its own root, so the upstream parent span id and the
+    // response Hi-Trace-Id carry the same id — and the client falls back to
+    // the transport's peer address (the recording transport reports the
+    // unspecified address); the reused upstream connection reports a negative
+    // served count.
+    EXPECT_EQ(third[2], "access-server-test-entry");
+    EXPECT_EQ(third[3].size(), 16u);
+    EXPECT_TRUE(std::all_of(third[3].begin(), third[3].end(), [](char character) {
+        return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
+    })) << third[3];
+    EXPECT_FALSE(third[4].empty());
+    EXPECT_EQ(third[4], upstream_state.requests[2].parent_span_id);
+    EXPECT_EQ(third[4], upstream_state.requests[2].trace_id);
+    const std::size_t third_response = output.rfind("HTTP/1.1 ");
+    ASSERT_NE(third_response, std::string::npos) << output;
+    EXPECT_EQ(third[4], response_header(std::string_view(output).substr(third_response), "Hi-Trace-Id"));
+    EXPECT_EQ(third[6], "GET");
+    EXPECT_EQ(third[7], "api.example.com");
+    EXPECT_FALSE(third[8].empty());
+    EXPECT_EQ(third[9], "/proxy");
+    EXPECT_EQ(third[17], "200");
+    EXPECT_LT(std::stoll(third[18]), 0) << third[18];
+    EXPECT_GE(std::stoll(third[19]), 0);
+
+    // Served without a CAT client: nothing is minted. Java logs its Noop
+    // placeholder "1" here; that is deliberately not replicated and the column
+    // keeps its "-" default.
+    EXPECT_EQ(fourth[2], "access-server-test-entry");
+    EXPECT_EQ(fourth[3].size(), 16u);
+    EXPECT_EQ(fourth[4], "-");
+    EXPECT_EQ(fourth[17], "200");
+    EXPECT_LT(std::stoll(fourth[18]), 0) << fourth[18];
 }
 
 } // namespace

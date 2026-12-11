@@ -91,6 +91,23 @@ private:
     bool closed_ = false;
 };
 
+// How the component request relates to a CAT client.
+enum class ComponentCatMode {
+    Disabled,
+    // The client is attached to another loop than the request: every
+    // transaction creation fails, as when CAT is unusable.
+    WrongLoop,
+    // A running client on the request loop.
+    Running,
+};
+
+constexpr std::string_view kComponentRequest =
+        "GET /telemetry HTTP/1.1\r\n"
+        "Host: api.example.com\r\n"
+        "traceparent: 00-11111111111111111111111111111111-2222222222222222-01\r\n"
+        "tracestate: vendor=opaque,bnrc=aL8nZlUy-1nka5V\r\n"
+        "Connection: close\r\n\r\n";
+
 struct ComponentResult {
     bool trace_constants_compiled = false;
     bool context_updated = false;
@@ -98,12 +115,14 @@ struct ComponentResult {
     bool upstream_injected = false;
     bool response_finalized = false;
     bool cat_disabled = false;
+    bool cat_start_failed = false;
     bool provider_disabled = false;
     std::string initial_tenant;
     std::string bound_trace_parent;
     std::string updated_tenant;
     std::string removed_tenant;
     std::string trace_parent;
+    std::string trace_message_id;
     std::string upstream_trace_state;
     std::string upstream_trace_id;
     std::string response_trace_id;
@@ -111,13 +130,14 @@ struct ComponentResult {
 };
 
 fiber::async::DetachedTask run_component_request(fiber::event::EventLoop *loop, fiber::cat::CatClient *cat_client,
-                                                 ComponentResult *result, std::promise<void> *done) {
-    auto transport = std::make_unique<TelemetryTransport>(
-            *loop, "GET /telemetry HTTP/1.1\r\n"
-                   "Host: api.example.com\r\n"
-                   "traceparent: 00-11111111111111111111111111111111-2222222222222222-01\r\n"
-                   "tracestate: vendor=opaque,bnrc=aL8nZlUy-1nka5V\r\n"
-                   "Connection: close\r\n\r\n");
+                                                 ComponentResult *result, std::promise<void> *done, std::string request,
+                                                 bool run_cat_client) {
+    if (run_cat_client && !cat_client->start()) {
+        result->cat_start_failed = true;
+        done->set_value();
+        co_return;
+    }
+    auto transport = std::make_unique<TelemetryTransport>(*loop, std::move(request));
     fiber::http::HttpHandler handler = [cat_client,
                                         result](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
         fiber::access_server::ScriptExecutionContext execution(exchange);
@@ -174,6 +194,7 @@ fiber::async::DetachedTask run_component_request(fiber::event::EventLoop *loop, 
         result->upstream_trace_id.assign(upstream_headers.get("hi-trace-id"));
 
         result->trace_parent.assign(trace.trace_parent());
+        result->trace_message_id.assign(trace.trace_message_id());
         result->response_finalized = trace.finalize_response_headers(execution.response_headers());
         result->response_trace_id.assign(execution.response_headers().get("hi-trace-id"));
         result->cat_disabled = !observability.root_transaction().valid() && trace.trace_id().empty();
@@ -191,13 +212,17 @@ fiber::async::DetachedTask run_component_request(fiber::event::EventLoop *loop, 
     };
     fiber::http::Http1Connection connection(std::move(transport), handler, {});
     co_await connection.run();
+    if (run_cat_client) {
+        co_await cat_client->shutdown();
+    }
     done->set_value();
 }
 
-ComponentResult run_component_request(bool wrong_cat_loop = false) {
-    fiber::event::EventLoopGroup group(wrong_cat_loop ? 2 : 1);
+ComponentResult run_component_request(ComponentCatMode cat_mode = ComponentCatMode::Disabled,
+                                      std::string_view request = kComponentRequest) {
+    fiber::event::EventLoopGroup group(cat_mode == ComponentCatMode::WrongLoop ? 2 : 1);
     std::unique_ptr<fiber::cat::CatClient> cat_client;
-    if (wrong_cat_loop) {
+    if (cat_mode != ComponentCatMode::Disabled) {
         fiber::cat::CatClientConfigParams params{
                 .app_key = "telemetry-test",
                 .hostname = "test-host",
@@ -215,7 +240,21 @@ ComponentResult run_component_request(bool wrong_cat_loop = false) {
             ADD_FAILURE() << "failed to construct CAT test config";
             return {};
         }
-        auto created = fiber::cat::CatClient::create(group.at(0), std::move(*config));
+        fiber::cat::CatClientOptions options;
+        if (cat_mode == ComponentCatMode::Running) {
+            // Nothing listens on the bootstrap address: message ids are minted
+            // locally, and the short timers keep the shutdown drain inside the
+            // test budget.
+            options.enable_heartbeat = false;
+            options.enable_system_stats = false;
+            options.collector_connect_timeout = 10ms;
+            options.collector_write_timeout = 10ms;
+            options.reconnect_initial_delay = 10ms;
+            options.reconnect_max_delay = 10ms;
+            options.shutdown_drain_timeout = 20ms;
+            options.aggregation_flush_interval = 10ms;
+        }
+        auto created = fiber::cat::CatClient::create(group.at(0), std::move(*config), options);
         if (!created) {
             ADD_FAILURE() << "failed to construct CAT test client";
             return {};
@@ -226,9 +265,10 @@ ComponentResult run_component_request(bool wrong_cat_loop = false) {
     ComponentResult result;
     std::promise<void> done;
     auto completed = done.get_future();
-    const std::size_t request_worker = wrong_cat_loop ? 1 : 0;
+    const std::size_t request_worker = cat_mode == ComponentCatMode::WrongLoop ? 1 : 0;
     fiber::async::spawn(group.at(request_worker), [&]() {
-        return run_component_request(&group.at(request_worker), cat_client.get(), &result, &done);
+        return run_component_request(&group.at(request_worker), cat_client.get(), &result, &done, std::string(request),
+                                     cat_mode == ComponentCatMode::Running);
     });
     EXPECT_EQ(completed.wait_for(2s), std::future_status::ready);
     group.stop();
@@ -267,20 +307,63 @@ TEST(AccessRequestTelemetryTest, ComponentsPreserveW3cAndScriptStateWhenCatIsDis
     EXPECT_TRUE(result.response_finalized);
     EXPECT_TRUE(result.response_trace_id.empty());
     EXPECT_TRUE(result.cat_disabled);
+    EXPECT_TRUE(result.trace_message_id.empty());
     EXPECT_TRUE(result.provider_disabled);
     EXPECT_EQ(result.copied_value, "request-owned");
 }
 
 TEST(AccessRequestTelemetryTest, CatCreationFailureDoesNotAffectW3cOrScriptState) {
-    const ComponentResult result = run_component_request(true);
+    const ComponentResult result = run_component_request(ComponentCatMode::WrongLoop);
 
     EXPECT_TRUE(result.cat_disabled);
+    EXPECT_TRUE(result.trace_message_id.empty());
     EXPECT_TRUE(result.provider_disabled);
     EXPECT_TRUE(result.trace_constants_compiled);
     EXPECT_EQ(result.initial_tenant, "blue");
     EXPECT_TRUE(result.upstream_injected);
     EXPECT_TRUE(result.upstream_trace_state.starts_with("vendor=opaque,bnrc="));
     EXPECT_TRUE(result.upstream_trace_id.empty());
+}
+
+// Java Trace.getCurrentRpcId(): the trace's rpc id is the inbound HI-SPAN-ID
+// when present and a minted message id otherwise, whatever the root id is.
+TEST(AccessRequestTelemetryTest, TraceMessageIdContinuesTheInboundSpanId) {
+    const ComponentResult result = run_component_request(ComponentCatMode::Running, "GET /telemetry HTTP/1.1\r\n"
+                                                                                    "Host: api.example.com\r\n"
+                                                                                    "HI-TRACE-ID: telemetry-root-1\r\n"
+                                                                                    "HI-SPAN-ID: telemetry-span-1\r\n"
+                                                                                    "Connection: close\r\n\r\n");
+
+    ASSERT_FALSE(result.cat_start_failed);
+    ASSERT_FALSE(result.cat_disabled);
+    EXPECT_EQ(result.trace_message_id, "telemetry-span-1");
+    EXPECT_EQ(result.response_trace_id, "telemetry-root-1");
+}
+
+TEST(AccessRequestTelemetryTest, TraceMessageIdIsMintedUnderAnInboundRootId) {
+    const ComponentResult result = run_component_request(ComponentCatMode::Running, "GET /telemetry HTTP/1.1\r\n"
+                                                                                    "Host: api.example.com\r\n"
+                                                                                    "HI-TRACE-ID: telemetry-root-2\r\n"
+                                                                                    "Connection: close\r\n\r\n");
+
+    ASSERT_FALSE(result.cat_start_failed);
+    ASSERT_FALSE(result.cat_disabled);
+    EXPECT_FALSE(result.trace_message_id.empty());
+    // A child of the inbound root, not the root id itself.
+    EXPECT_NE(result.trace_message_id, "telemetry-root-2");
+    EXPECT_EQ(result.response_trace_id, "telemetry-root-2");
+}
+
+TEST(AccessRequestTelemetryTest, TraceMessageIdIsMintedWithoutInboundContext) {
+    const ComponentResult result = run_component_request(ComponentCatMode::Running);
+
+    ASSERT_FALSE(result.cat_start_failed);
+    ASSERT_FALSE(result.cat_disabled);
+    EXPECT_FALSE(result.trace_message_id.empty());
+    // A new tree: the message id is its own root, so the response header
+    // carries the same id.
+    EXPECT_FALSE(result.response_trace_id.empty());
+    EXPECT_EQ(result.trace_message_id, result.response_trace_id);
 }
 
 } // namespace
