@@ -975,6 +975,65 @@ TEST(AccessRequestHandlerTest, MatchesRecordedConditionAndTemplateSyntaxSnapshot
               "origin=https://origin.example.test;forwarded_for=192.0.2.20;remote_addr=192.0.2.10");
 }
 
+// $req.host is the nginx $host equivalent: the pinned Fiber validates the request Host and
+// hands scripts a lower-cased, port-less copy with one trailing dot removed. $header.host
+// keeps the raw value, so forwarding ${$req.host} cannot leak a port or a non-canonical
+// spelling into the Host-suffix routing of the service behind the gateway.
+TEST(AccessRequestHandlerTest, ExposesNormalizedReqHostToRouteScripts) {
+    AccessScriptRuntime scripts;
+    RouteConfig canonical = response_route("/host", "req=${$req.host};raw=${$header.host}", 203);
+    canonical.condition = "$req.host == 'api.example.com'";
+    RouteConfig fallback = response_route("/host", "fallback");
+
+    RouteConfigStore store(scripts.compiler_adapter());
+    publish(store, project({}, {std::move(canonical), std::move(fallback)}));
+
+    const auto body_for = [&](std::string_view host, AccessRequestHandlerOptions options = {}) {
+        std::string request = "GET /host HTTP/1.1\r\nHost: ";
+        request.append(host);
+        request.append("\r\nConnection: close\r\n\r\n");
+        return response_body(run_request(store, std::move(request), scripts.request_adapter(), options));
+    };
+
+    EXPECT_EQ(body_for("api.example.com"), "req=api.example.com;raw=api.example.com");
+    EXPECT_EQ(body_for("API.Example.COM:8080"), "req=api.example.com;raw=API.Example.COM:8080");
+    EXPECT_EQ(body_for("api.example.com."), "req=api.example.com;raw=api.example.com.");
+    // Test mode rewrites the "_cluster" host before any script runs, so both constants
+    // observe the stripped spelling; only ploto-origin-host keeps the original.
+    AccessRequestHandlerOptions test_mode;
+    test_mode.test_mode = true;
+    EXPECT_EQ(body_for("API_GRAY.Example.COM:8080", test_mode), "req=api.example.com;raw=API.Example.COM:8080");
+}
+
+// Routing keeps the Java HostMatchNameFetcher validation, which accepts any port suffix and
+// any character outside the path/control set. $req.host applies the stricter pinned-Fiber
+// validator and yields an empty string for the same request, so a matched project does not
+// imply a non-empty $req.host.
+TEST(AccessRequestHandlerTest, KeepsJavaHostValidationWhenReqHostIsRejected) {
+    AccessScriptRuntime scripts;
+    RouteConfig canonical = response_route("/host", "canonical", 203);
+    canonical.condition = "$req.host == 'api.example.com'";
+    RouteConfig fallback = response_route("/host", "fallback req=${$req.host};raw=${$header.host}");
+
+    ProjectConfig config;
+    config.version = 1;
+    config.hosts = std::vector<HostConfigEntry>{host("api.example.com"), host("*.example.com")};
+    config.routes = {std::move(canonical), std::move(fallback)};
+    RouteConfigStore store(scripts.compiler_adapter());
+    publish(store, std::move(config));
+
+    const auto body_for = [&](std::string_view host) {
+        std::string request = "GET /host HTTP/1.1\r\nHost: ";
+        request.append(host);
+        request.append("\r\nConnection: close\r\n\r\n");
+        return response_body(run_request(store, std::move(request), scripts.request_adapter()));
+    };
+
+    EXPECT_EQ(body_for("api.example.com:abc"), "fallback req=;raw=api.example.com:abc");
+    EXPECT_EQ(body_for("api.example.com:99999"), "fallback req=;raw=api.example.com:99999");
+    EXPECT_EQ(body_for("evil@api.example.com"), "fallback req=;raw=evil@api.example.com");
+}
+
 TEST(AccessRequestHandlerTest, RoutesCanUseLinearRegexScriptFunctions) {
     // strings.match / strings.findAll arrive with the pinned Fiber's regex
     // engine; this guards them through the real script runtime and handler

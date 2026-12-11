@@ -50,6 +50,7 @@
 #include "routing/AccessScriptCompiler.h"
 #include "routing/EdgeFunctionLibrary.h"
 #include "routing/EdgeFunctionsSnapshot.h"
+#include "runtime/AccessScriptRuntime.h"
 #include "runtime/RouteConfigStore.h"
 
 #include <unistd.h>
@@ -2172,6 +2173,68 @@ TEST(ProxyExecutorTest, BridgesJavaCompatibleResponseHeadersAndBody) {
     EXPECT_EQ(output.find("X-Override: upstream\r\n"), std::string::npos);
     EXPECT_EQ(count_header(output, "X-Override:"), 1U);
     EXPECT_NE(output.find("bridge-body"), std::string::npos) << output;
+
+    std::promise<void> shutdown_promise;
+    auto shutdown_future = shutdown_promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() { return shutdown(&pool, &server, &shutdown_promise); });
+    ASSERT_EQ(shutdown_future.wait_for(2s), std::future_status::ready);
+    group.stop();
+    group.join();
+}
+
+// proxy_headers Host: ${$req.host} forwards the validated request host the way nginx
+// forwards $host — lower case and without the client's port — where ${$header.host} would
+// pass the raw spelling through to a service that selects its environment by Host suffix.
+// The Java-compatible project matching still accepts a malformed port, but the rejected
+// constant renders empty, so that header is skipped and the upstream sees the selected
+// endpoint's own Host.
+TEST(ProxyExecutorTest, ForwardsNormalizedReqHostAsUpstreamHost) {
+    fiber::event::EventLoopGroup group(1);
+    fiber::http::StealableHttp1ConnectionPoolSet pool(group);
+    ASSERT_TRUE(pool.init());
+    group.start();
+
+    UpstreamState upstream_state;
+    std::promise<std::uint16_t> port_promise;
+    std::promise<TestHttpServer> server_promise;
+    auto port_future = port_promise.get_future();
+    auto server_future = server_promise.get_future();
+    fiber::async::spawn(group.at(0),
+                        [&]() { return start_server(&group.at(0), &upstream_state, &port_promise, &server_promise); });
+
+    TestHttpServer server = server_future.get();
+    ASSERT_NE(server.server, nullptr);
+    const std::uint16_t port = port_future.get();
+    ASSERT_NE(port, 0);
+
+    auto config = project_config(port);
+    (**config.routes->begin()).proxy_headers = {
+            {.name = "Host", .value = "${$req.host}"},
+    };
+    fiber::access_server::AccessScriptCompiler scripts;
+    fiber::access_server::AccessScriptRuntime script_runtime;
+    fiber::access_server::RouteConfigStore store(scripts.adapter());
+    auto published = store.apply("orders", std::move(config));
+    ASSERT_TRUE(published) << published.error().message;
+
+    fiber::access_server::ProxyExecutor executor(pool);
+    const auto proxy = [&](std::string host) {
+        std::string output;
+        std::promise<void> request_promise;
+        auto request_future = request_promise.get_future();
+        std::string request = "GET /proxy HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n";
+        fiber::async::spawn(group.at(0), [&]() {
+            return run_downstream(&group.at(0), &store, executor.adapter(), std::move(request), &output,
+                                  &request_promise, nullptr, false, nullptr, script_runtime.request_adapter());
+        });
+        return request_future.wait_for(5s);
+    };
+
+    ASSERT_EQ(proxy("API.Example.COM:8080"), std::future_status::ready);
+    ASSERT_EQ(proxy("api.example.com:abc"), std::future_status::ready);
+    ASSERT_EQ(upstream_state.requests.size(), 2U);
+    EXPECT_EQ(upstream_state.requests[0].host, "api.example.com");
+    EXPECT_EQ(upstream_state.requests[1].host, "127.0.0.1:" + std::to_string(port));
 
     std::promise<void> shutdown_promise;
     auto shutdown_future = shutdown_promise.get_future();

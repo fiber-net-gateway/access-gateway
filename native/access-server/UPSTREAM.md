@@ -10,7 +10,7 @@ HTTP, JSON/script, Nacos, CAT, and Prometheus modules are consumed from the pinn
 historical application import revision.
 
 The current reusable Fiber dependency is pinned at
-`676fe1f41440fadded2df5be6503d8c25de6f9da` (upstream `master`, fetched 2026-12-07). The pinned
+`f5777285829fe51134293b14c5225eb661373b2e` (upstream `master`, fetched 2026-12-11). The pinned
 revision carries one repository-owned compatibility patch — the glibc 2.17 regex-cache
 `thread_local` destructor removal (`native/patches/0001`, see `native/patches/README.md`); the
 historical TLS dynamic-credential lifetime defect
@@ -19,6 +19,27 @@ briefly patched against `f832d5458d3bfca1cefa45a4c7a6cb1cd0662f23`, is fixed ups
 The repository-owned regression
 `ProxyExecutorTest.StreamsChunkedUpstreamWhoseFramingArrivesSeparatelyFromPayload` still guards
 the HTTP/1 chunked split-framing fix from the application side.
+The reviewed update range from the previous pin is
+`676fe1f41440fadded2df5be6503d8c25de6f9da..f5777285829fe51134293b14c5225eb661373b2e` (one
+non-merge commit, fast-forward, fetched 2026-12-11). `f5777285` adds the script constant
+`$req.host` and its validator `fiber::http::http_normalize_host` (`include/fiber/http/HttpHost.h`,
+`src/http/HttpHost.cpp`, collected by the recursive source glob): nginx `ngx_http_validate_host`
+semantics extended with port validation (decimal digits in 0–65535), RFC 3986 reg-name / IP-literal
+character validation, and empty-literal rejection. `$req.host` is the lower-cased, port-less request
+Host with one trailing dot removed, cached at its first use; a missing or invalid Host yields an
+empty string. It removes no API and changes no existing behavior: the `ExchangeConstExtension`
+change only adds a constant, and `native/patches/0001` still applies unchanged because the commit
+does not touch `src/script/std/RegexCache.cpp`. access-server adopts it as an additive script
+constant, covered through the real handler and proxy executor by
+`AccessRequestHandlerTest.ExposesNormalizedReqHostToRouteScripts` and
+`ProxyExecutorTest.ForwardsNormalizedReqHostAsUpstreamHost`; configurations that do not name
+`$req.host` compile and behave as before. Project matching keeps the repository-owned `HostMatcher`
+validator: it is the Java `HostMatchNameFetcher.validateHost` port required by the Java
+compatibility baseline, and `http_normalize_host` is strictly stricter than it on malformed Host
+values (non-numeric or out-of-range ports, characters outside the reg-name set, malformed IP-literal
+brackets) while both agree on every well-formed Host. The two validators are therefore not
+interchangeable for routing; `AccessRequestHandlerTest.KeepsJavaHostValidationWhenReqHostIsRejected`
+records the difference.
 The reviewed update range from the previous pin is
 `f7f04ea121d0aebe5a17c0e566646a6c8dd15627..676fe1f41440fadded2df5be6503d8c25de6f9da` (fifty-one
 non-merge commits, fast-forward, fetched 2026-12-07). Its behavioral core is three clusters.
