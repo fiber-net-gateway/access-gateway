@@ -554,7 +554,7 @@ bool AccessServerMetrics::initialize(event::EventLoopGroup &worker_group) {
                                        "Completed access-server requests by response status code.", kStatusCodeLabel);
     auto response_compression =
             registry_.register_counter("access_server_response_compression_total",
-                                       "Negotiated outcomes for gzip-enabled RESPONSE routes.", kResultLabel);
+                                       "Negotiated outcomes for gzip-enabled PROXY and SCRIPT routes.", kResultLabel);
     auto duration =
             registry_.register_histogram("access_server_request_duration_seconds", "Access-server request duration.",
                                          kDurationBounds, prometheus::HistogramUnit::Microseconds);

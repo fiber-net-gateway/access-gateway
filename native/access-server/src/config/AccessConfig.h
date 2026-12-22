@@ -53,7 +53,7 @@ enum class BodyType : std::uint8_t {
     Template,
 };
 
-inline constexpr std::uint8_t kDefaultGzipLevel = 6;
+inline constexpr std::uint8_t kDefaultGzipLevel = 4;
 
 struct ResponseGzipConfig {
     bool enabled = false;

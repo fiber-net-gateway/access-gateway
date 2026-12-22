@@ -35,8 +35,9 @@
   <li>Fill in the external <code>Path pattern</code> above the editor.</li>
   <li>Optionally fill in <code>Method</code>; blank means every HTTP method.</li>
   <li>
-    Choose the optional <code>Gzip response</code> setting; <code>true</code> uses level 6 and an
-    integer from <code>1</code> through <code>9</code> selects a level.
+    Optionally configure <code>Gzip response</code>: omitted and <code>true</code> both enable level
+    4 compression, an integer from <code>1</code> through <code>9</code> selects a level, and
+    <code>false</code> disables compression.
   </li>
   <li>Put only the script source in the JavaScript editor.</li>
   <li>Fix local issues and save a new immutable configuration version.</li>
@@ -129,11 +130,14 @@
   >
 </h2>
 <p>
-  When Gzip response is enabled, access-server negotiates <code>Accept-Encoding</code> and wraps the
-  script response with the shared streaming response writer. It only transforms the fixed common
-  MIME allowlist (for example <code>text/plain</code>, <code>application/json</code>, and
-  <code>application/xml</code>); short, already encoded, and other MIME responses remain identity
-  responses.
+  With Gzip response enabled (the default unless set to <code>false</code>), access-server evaluates
+  <code>Accept-Encoding</code> and wraps the script response with the shared streaming response
+  writer. It only transforms the fixed 13-entry text/structured MIME allowlist (including
+  <code>text/plain</code>, <code>text/xml</code>, <code>application/json</code>,
+  <code>application/x-javascript</code>, <code>application/xml</code>, and
+  <code>application/xhtml+xml</code>) when known <code>Content-Length</code> is at least 16 KiB (or
+  streaming without <code>Content-Length</code>); shorter, already encoded, non-allowlisted, or
+  non-gzip-accepting responses pass through unchanged without returning 406.
 </p>
 <h3 id="4-1-implicit-response">
   4.1 Implicit response<a

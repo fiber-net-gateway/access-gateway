@@ -37,7 +37,7 @@ const routeFields = new Set([
   'upstream_tls',
 ])
 
-export const ROUTE_COMPILER_REVISION = 'project-routes-upstream-mtls-gzip-host-aliases-v1'
+export const ROUTE_COMPILER_REVISION = 'project-routes-upstream-mtls-gzip-host-aliases-v2'
 
 const networkPolicyRouteId = '00000000-0000-4000-8000-000000000099'
 
@@ -643,7 +643,7 @@ function validateUpstreamTls(
   }
 }
 
-function validateResponseGzip(
+function validateRouteGzip(
   route: RouteItemModel,
   lineCounter: LineCounter,
   document: ReturnType<typeof parseDocument>,
@@ -668,84 +668,14 @@ function validateResponseGzip(
     )
     return
   }
-  if (gzip === false) return
 
-  // PROXY and SCRIPT responses are compressed after their final upstream or
-  // script headers are known. Only RESPONSE routes need body/status checks at
-  // configuration time.
-  if (value.type !== 'RESPONSE') return
-
-  const body = value.body
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+  if (value.type === 'RESPONSE') {
     issues.push(
       issue(
         route,
         lineCounter,
-        'ROUTE_GZIP_BODY_CONFLICT',
-        'Enabled gzip requires a non-empty TEXT, BASE64, or TEMPLATE response body',
-        'gzip',
-        offset,
-      ),
-    )
-  } else {
-    const bodyValue = body as Readonly<Record<string, unknown>>
-    if (
-      (bodyValue.type !== 'TEXT' && bodyValue.type !== 'BASE64' && bodyValue.type !== 'TEMPLATE') ||
-      typeof bodyValue.content !== 'string' ||
-      ((bodyValue.type === 'TEXT' || bodyValue.type === 'BASE64') && bodyValue.content.length === 0)
-    ) {
-      issues.push(
-        issue(
-          route,
-          lineCounter,
-          'ROUTE_GZIP_BODY_CONFLICT',
-          'Enabled gzip requires a non-empty TEXT, BASE64, or TEMPLATE response body',
-          'gzip',
-          offset,
-        ),
-      )
-    }
-  }
-
-  const status =
-    typeof value.status === 'number'
-      ? value.status
-      : typeof value.status === 'string' && /^[+-]?\d+$/u.test(value.status)
-        ? Number(value.status)
-        : null
-  if (
-    status !== null &&
-    ((status >= 100 && status < 200) ||
-      status === 204 ||
-      status === 205 ||
-      status === 206 ||
-      status === 304)
-  ) {
-    issues.push(
-      issue(
-        route,
-        lineCounter,
-        'ROUTE_GZIP_STATUS_CONFLICT',
-        'gzip is not supported for informational, 204, 205, 206, or 304 responses',
-        'gzip',
-        offset,
-      ),
-    )
-  }
-
-  const responseHeaders = value.response_headers
-  if (
-    typeof responseHeaders === 'object' &&
-    responseHeaders !== null &&
-    !Array.isArray(responseHeaders) &&
-    Object.keys(responseHeaders).some((name) => name.toLowerCase() === 'content-encoding')
-  ) {
-    issues.push(
-      issue(
-        route,
-        lineCounter,
-        'ROUTE_GZIP_CONTENT_ENCODING_CONFLICT',
-        'Remove response_headers.Content-Encoding when gzip is enabled',
+        'ROUTE_GZIP_ROUTE_TYPE_CONFLICT',
+        'gzip is only valid for PROXY and SCRIPT routes',
         'gzip',
         offset,
       ),
@@ -917,7 +847,7 @@ function parseRoute(route: RouteItemModel): {
   )
   if (methodIssue) issues.push(methodIssue)
   validateRouteFieldShapes(route, lineCounter, document, value, issues)
-  validateResponseGzip(route, lineCounter, document, value, issues)
+  validateRouteGzip(route, lineCounter, document, value, issues)
   return { value: issues.length === 0 ? value : null, issues }
 }
 

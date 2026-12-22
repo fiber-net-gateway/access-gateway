@@ -190,13 +190,13 @@ test('rejects scalar header blocks that YAML accepts but the native route codec 
   )
 })
 
-test('compiles boolean and numeric RESPONSE gzip settings without coercion', () => {
+test('compiles boolean and numeric PROXY and SCRIPT gzip settings without coercion', () => {
   const result = compileProjectRoutes(
     'api.example.com',
     model(
-      'path: /default\ntype: RESPONSE\nstatus: 200\nbody: { type: TEXT, content: ok }\ngzip: true',
-      'path: /fast\ntype: RESPONSE\nstatus: 200\nbody: { type: BASE64, content: YQ== }\ngzip: 1',
-      'path: /identity\ntype: RESPONSE\nstatus: 200\ngzip: false',
+      'path: /default\ntype: PROXY\nservice: users\ngzip: true',
+      'path: /fast\ntype: PROXY\nservice: users\ngzip: 1',
+      'path: /disabled\ntype: PROXY\nservice: users\ngzip: false',
     ),
   )
 
@@ -204,31 +204,19 @@ test('compiles boolean and numeric RESPONSE gzip settings without coercion', () 
   const payload = JSON.parse(result.compiled!.payloadText) as { routes: unknown[] }
   assert.deepEqual(payload.routes, [
     {
-      body: { content: 'ok', type: 'TEXT' },
       gzip: true,
       path: '/default',
-      status: 200,
-      type: 'RESPONSE',
+      service: 'users',
+      type: 'PROXY',
     },
     {
-      body: { content: 'YQ==', type: 'BASE64' },
       gzip: 1,
       path: '/fast',
-      status: 200,
-      type: 'RESPONSE',
+      service: 'users',
+      type: 'PROXY',
     },
-    { gzip: false, path: '/identity', status: 200, type: 'RESPONSE' },
+    { gzip: false, path: '/disabled', service: 'users', type: 'PROXY' },
   ])
-})
-
-test('accepts gzip on dynamic routes and rejects unsupported response combinations', () => {
-  for (const source of [
-    'path: /proxy\ntype: PROXY\nservice: users\ngzip: true',
-    'path: /template\ntype: RESPONSE\nstatus: 200\nbody: { type: TEMPLATE, content: value }\ngzip: true',
-  ]) {
-    const result = compileProjectRoutes('api.example.com', model(source))
-    assert.deepEqual(result.issues, [], source)
-  }
 
   const script = compileProjectRoutes('api.example.com', {
     ...model(),
@@ -240,29 +228,38 @@ test('accepts gzip on dynamic routes and rejects unsupported response combinatio
         source: 'resp.send(200, "script")',
         gzip: 1,
       },
+      {
+        id: '00000000-0000-4000-8000-000000000002',
+        format: 'js',
+        path: '/script-disabled',
+        source: 'resp.send(200, "script")',
+        gzip: false,
+      },
     ],
   })
   assert.deepEqual(script.issues, [])
   assert.deepEqual(script.compiled?.routes, [
     { gzip: 1, path: '/script', script: 'resp.send(200, "script")', type: 'SCRIPT' },
+    { gzip: false, path: '/script-disabled', script: 'resp.send(200, "script")', type: 'SCRIPT' },
   ])
+})
 
+test('rejects invalid gzip scalars and any gzip configuration on RESPONSE routes', () => {
   const cases = [
-    { source: 'path: /\ntype: RESPONSE\ngzip: 0', code: 'INVALID_ROUTE_GZIP' },
-    { source: 'path: /\ntype: RESPONSE\ngzip: "1"', code: 'INVALID_ROUTE_GZIP' },
+    { source: 'path: /api\ntype: PROXY\nservice: users\ngzip: 0', code: 'INVALID_ROUTE_GZIP' },
+    { source: 'path: /api\ntype: PROXY\nservice: users\ngzip: "1"', code: 'INVALID_ROUTE_GZIP' },
     {
-      source:
-        'path: /\ntype: RESPONSE\nstatus: 204\nbody: { type: TEXT, content: body }\ngzip: true',
-      code: 'ROUTE_GZIP_STATUS_CONFLICT',
+      source: 'path: /\ntype: RESPONSE\nstatus: 200\nbody: { type: TEXT, content: ok }\ngzip: true',
+      code: 'ROUTE_GZIP_ROUTE_TYPE_CONFLICT',
+    },
+    {
+      source: 'path: /\ntype: RESPONSE\nstatus: 200\ngzip: false',
+      code: 'ROUTE_GZIP_ROUTE_TYPE_CONFLICT',
     },
     {
       source:
-        'path: /\ntype: RESPONSE\nstatus: 200\nbody: { type: TEXT, content: body }\ngzip: true\nresponse_headers: { content-encoding: br }',
-      code: 'ROUTE_GZIP_CONTENT_ENCODING_CONFLICT',
-    },
-    {
-      source: 'path: /\ntype: RESPONSE\nstatus: 200\ngzip: true',
-      code: 'ROUTE_GZIP_BODY_CONFLICT',
+        'path: /template\ntype: RESPONSE\nstatus: 200\nbody: { type: TEMPLATE, content: value }\ngzip: 4',
+      code: 'ROUTE_GZIP_ROUTE_TYPE_CONFLICT',
     },
   ]
 

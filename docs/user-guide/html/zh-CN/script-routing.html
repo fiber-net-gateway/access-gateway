@@ -33,10 +33,8 @@
   <li>在脚本卡片上方填写外置 <code>Path pattern</code>；</li>
   <li>可选填写 <code>Method</code>，留空表示所有 HTTP method；</li>
   <li>
-    可选设置 <code>Gzip 响应</code>：<code>true</code> 使用级别 6，整数 <code>1</code>–<code
-      >9</code
-    >
-    指定级别；
+    可选设置 <code>Gzip 响应</code>：缺省和 <code>true</code> 均开启压缩（级别 4），整数
+    <code>1</code>–<code>9</code> 指定级别，<code>false</code> 关闭；
   </li>
   <li>在 JavaScript 编辑器中填写脚本正文；</li>
   <li>修复浏览器本地问题后保存为新的不可变配置版本；</li>
@@ -132,10 +130,15 @@ Content-Type: application/json
   >
 </h2>
 <p>
-  启用 Gzip 响应后，access-server 根据 <code>Accept-Encoding</code> 协商，并用共享的流式 response
-  writer 包装脚本 响应。只有固定的常见 MIME 白名单（例如
-  <code>text/plain</code>、<code>application/json</code>、<code>application/xml</code>）会被转换；
-  短响应、已有编码的响应和其他 MIME 保持 identity。
+  默认（或显式启用）Gzip 响应时，access-server 根据
+  <code>Accept-Encoding</code> 协商，并用共享的流式 response writer 包装脚本响应。只有固定的 13
+  种常见文本/结构化 MIME 白名单（如 <code>text/plain</code>、<code>text/xml</code>、
+  <code>application/json</code
+  >、<code>application/x-javascript</code>、<code>application/xml</code>、<code
+    >application/xhtml+xml</code
+  >
+  等）且 已知 <code>Content-Length &gt;= 16 KiB</code>（或未知长度的流式响应）会被转换；小于 16
+  KiB、已有编码、不在白名单 内或客户端不接受 <code>gzip</code> 的响应保持原样传输（不返回 406）。
 </p>
 <h3 id="4-1-隐式响应">
   4.1 隐式响应<a

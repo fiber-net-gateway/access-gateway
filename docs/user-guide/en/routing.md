@@ -204,29 +204,29 @@ matcher's structural priority.
 
 ## 6. YAML Route field reference
 
-| Field                  | Route types           | Rule and default                                                                                                                             |
-| ---------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `path`                 | All                   | Required, non-empty ASCII Path pattern                                                                                                       |
-| `method`               | All                   | Optional; missing/`null` matches all, otherwise exact                                                                                        |
-| `type`                 | All                   | YAML must use `RESPONSE` or `PROXY`                                                                                                          |
-| `condition`            | YAML                  | Optional synchronous expression                                                                                                              |
-| `service`              | PROXY                 | Named service, optionally `service/cluster`                                                                                                  |
-| `cluster`              | PROXY                 | Explicit cluster overriding the service suffix                                                                                               |
-| `addresses`            | PROXY                 | Static HTTP(S) authorities used when `service` is absent                                                                                     |
-| `proxy_headers`        | PROXY                 | Header templates sent upstream                                                                                                               |
-| `response_headers`     | RESPONSE/PROXY        | Header templates sent to the client                                                                                                          |
-| `context`              | PROXY                 | Trace/CAT context templates                                                                                                                  |
-| `rewrite`              | PROXY                 | Upstream path template; original query is appended                                                                                           |
-| `status`               | RESPONSE              | Required; native accepts 100–999; use standard HTTP statuses                                                                                 |
-| `body`                 | RESPONSE              | Optional; missing means an empty body                                                                                                        |
-| `gzip`                 | RESPONSE/PROXY/SCRIPT | Optional; `true` uses level 6, `1`–`9` selects a level, `false` disables                                                                     |
-| `timeout`              | PROXY                 | Response-header timeout; also floors the per-read body idle timeout in both directions (`max(60s, timeout)`); default 60000 ms, minimum 5 ms |
-| `max_client_body_size` | RESPONSE/PROXY        | Request limit; missing or numeric 0 uses the server default                                                                                  |
-| `max_proxy_body_size`  | PROXY                 | Non-zero value overrides the upstream-response limit                                                                                         |
-| `websocket_timeout`    | PROXY                 | Positive value enables WebSocket tunneling and sets tunnel I/O timeout                                                                       |
-| `flush`                | PROXY                 | `true` enables low-latency bidirectional body flush; upstream `X-Accel-Buffering: no/yes` overrides response buffering and passes through    |
-| `allows`               | All                   | CIDR allow/deny sequence; `!` prefixes deny entries                                                                                          |
-| `upstream_tls`         | PROXY                 | Native-only immutable outbound TLS transport profile                                                                                         |
+| Field                  | Route types    | Rule and default                                                                                                                             |
+| ---------------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `path`                 | All            | Required, non-empty ASCII Path pattern                                                                                                       |
+| `method`               | All            | Optional; missing/`null` matches all, otherwise exact                                                                                        |
+| `type`                 | All            | YAML must use `RESPONSE` or `PROXY`                                                                                                          |
+| `condition`            | YAML           | Optional synchronous expression                                                                                                              |
+| `service`              | PROXY          | Named service, optionally `service/cluster`                                                                                                  |
+| `cluster`              | PROXY          | Explicit cluster overriding the service suffix                                                                                               |
+| `addresses`            | PROXY          | Static HTTP(S) authorities used when `service` is absent                                                                                     |
+| `proxy_headers`        | PROXY          | Header templates sent upstream                                                                                                               |
+| `response_headers`     | RESPONSE/PROXY | Header templates sent to the client                                                                                                          |
+| `context`              | PROXY          | Trace/CAT context templates                                                                                                                  |
+| `rewrite`              | PROXY          | Upstream path template; original query is appended                                                                                           |
+| `status`               | RESPONSE       | Required; native accepts 100–999; use standard HTTP statuses                                                                                 |
+| `body`                 | RESPONSE       | Optional; missing means an empty body                                                                                                        |
+| `gzip`                 | PROXY/SCRIPT   | Optional; enabled by default (level 4), `true` uses level 4, `1`–`9` selects a level, `false` disables; unsupported on `RESPONSE`            |
+| `timeout`              | PROXY          | Response-header timeout; also floors the per-read body idle timeout in both directions (`max(60s, timeout)`); default 60000 ms, minimum 5 ms |
+| `max_client_body_size` | RESPONSE/PROXY | Request limit; missing or numeric 0 uses the server default                                                                                  |
+| `max_proxy_body_size`  | PROXY          | Non-zero value overrides the upstream-response limit                                                                                         |
+| `websocket_timeout`    | PROXY          | Positive value enables WebSocket tunneling and sets tunnel I/O timeout                                                                       |
+| `flush`                | PROXY          | `true` enables low-latency bidirectional body flush; upstream `X-Accel-Buffering: no/yes` overrides response buffering and passes through    |
+| `allows`               | All            | CIDR allow/deny sequence; `!` prefixes deny entries                                                                                          |
+| `upstream_tls`         | PROXY          | Native-only immutable outbound TLS transport profile                                                                                         |
 
 Durations accept integer milliseconds or case-insensitive strings such as `500`, `500ms`, and `5s`.
 Data sizes accept integer bytes or binary units such as `64k`, `4m`, and `1g`. New configuration should
@@ -248,7 +248,6 @@ status: 200
 body:
     type: TEXT
     content: ok
-gzip: true
 response_headers:
     Content-Type: text/plain; charset=utf-8
     Cache-Control: no-store
@@ -309,25 +308,25 @@ Transfer-Encoding, Upgrade
 
 ### 7.4 Gzip content negotiation
 
-Omitting `gzip` or setting it to `false` disables compression. `true` uses the default compression level
-6; an integer from `1` through `9` selects that level. `RESPONSE`, `PROXY`, and `SCRIPT` routes may
-enable it. Static `TEXT` and `BASE64` bodies are precompressed before publication; `TEMPLATE` bodies
-and proxy/script responses use the shared request-local streaming writer after their final headers are
-known. The fixed MIME list is `text/html`, `text/plain`, `text/css`, `text/javascript`,
-`application/javascript`, `application/json`, `application/xml`, `application/rss+xml`, `application/wasm`,
-and `image/svg+xml`.
+`gzip` is only supported on `PROXY` and `SCRIPT` routes; configuring `gzip` on a `RESPONSE` route is
+rejected by both the Console and native compilers.
 
-When enabled, access-server negotiates `gzip`, `identity`, `*`, and `q` weights from `Accept-Encoding`.
-A request without that header receives identity; explicitly rejecting both available representations
-returns 406 `NOT_ACCEPTABLE`. A response that is eligible for transformation merges
-`Vary: Accept-Encoding`; a selected gzip variant carries `Content-Encoding: gzip`. Static `TEXT` and
-`BASE64` responses retain a gzip `Content-Length`, while `TEMPLATE`, `PROXY`, and `SCRIPT` responses
-use the streaming writer's automatic/chunked framing. A configured strong ETag is weakened when the
-representation is transformed. HEAD performs the same coding selection and sends its headers without a body.
+On `PROXY` and `SCRIPT` routes, omitting `gzip` or setting it to `true` enables streaming compression at
+default level 4; an integer from `1` through `9` selects that level, and `false` disables compression.
+Compression runs through the shared request-local streaming writer once final response headers are known,
+for responses with a known `Content-Length` of at least 16 KiB (16384 bytes; chunked responses without a
+`Content-Length` header still enter streaming compression). The fixed MIME allowlist is `text/html`,
+`text/plain`, `text/css`, `text/javascript`, `text/xml`, `application/javascript`,
+`application/x-javascript`, `application/json`, `application/xml`, `application/xhtml+xml`,
+`application/rss+xml`, `application/wasm`, and `image/svg+xml`.
 
-Configuration compilation rejects an empty RESPONSE body, a 1xx/204/205/206/304 RESPONSE status, or
-a simultaneous RESPONSE `response_headers.Content-Encoding` value. A dynamic response with an
-unsupported MIME or an existing content encoding is passed through unchanged.
+When enabled, access-server evaluates `gzip`, `identity`, `*`, and `q` weights from `Accept-Encoding`. If
+the header is absent or the client does not accept `gzip` (for example, `br`-only requests), access-server
+bypasses compression and passes the request/response through without returning 406. Responses eligible for
+transformation merge `Vary: Accept-Encoding`; selected gzip responses emit `Content-Encoding: gzip`, use
+automatic/chunked framing, and weaken any strong ETag. Responses smaller than 16 KiB, outside the MIME
+allowlist, already carrying `Content-Encoding`, or marked `Cache-Control: no-transform` are passed through
+unchanged.
 
 ## 8. PROXY Routes
 

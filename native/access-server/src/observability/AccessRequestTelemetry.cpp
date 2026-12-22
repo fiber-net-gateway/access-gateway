@@ -12,18 +12,23 @@ constexpr std::string_view kTraceCluster = "HI-TRACE-CLUSTER";
 // access-server deliberately keeps this list fixed. It covers the text and
 // structured-data representations emitted by the gateway while avoiding
 // already-compressed media and arbitrary binary payloads.
-constexpr std::array<std::string_view, 10> kGzipMimeTypes{
+constexpr std::array<std::string_view, 13> kGzipMimeTypes{
         "text/html",
         "text/plain",
         "text/css",
         "text/javascript",
+        "text/xml",
         "application/javascript",
+        "application/x-javascript",
         "application/json",
         "application/xml",
+        "application/xhtml+xml",
         "application/rss+xml",
         "application/wasm",
         "image/svg+xml",
 };
+
+constexpr std::size_t kMinDynamicGzipBytes = 16 * 1024;
 
 const ClientMetadataResolver &default_client_metadata_resolver() noexcept {
     static const ClientMetadataResolver resolver;
@@ -88,7 +93,7 @@ common::IoResult<void> AccessRequestTelemetry::enable_response_compression(std::
             .any_type = false,
             .types = {},
             .type_views = kGzipMimeTypes,
-            .min_length = 20,
+            .min_length = kMinDynamicGzipBytes,
             .compression_level = static_cast<int>(level),
             .request_accepts_gzip = request_accepts_gzip,
             .all_body_statuses = true,

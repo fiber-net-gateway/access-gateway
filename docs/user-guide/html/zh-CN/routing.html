@@ -469,12 +469,10 @@ service: report-service/stable
     </tr>
     <tr>
       <td><code>gzip</code></td>
-      <td>RESPONSE/PROXY/SCRIPT</td>
+      <td>PROXY/SCRIPT</td>
       <td>
-        可选；<code>true</code> 使用级别 6，<code>1</code>–<code>9</code> 指定级别，<code
-          >false</code
-        >
-        关闭
+        可选；缺省开启（级别 4），<code>true</code> 使用级别 4，<code>1</code>–<code>9</code>
+        指定级别，<code>false</code> 关闭；<code>RESPONSE</code> 不支持配置 <code>gzip</code>
       </td>
     </tr>
     <tr>
@@ -554,7 +552,6 @@ status: 200
 body:
     type: TEXT
     content: ok
-gzip: true
 response_headers:
     Content-Type: text/plain; charset=utf-8
     Cache-Control: no-store
@@ -627,30 +624,33 @@ Transfer-Encoding, Upgrade
   >
 </h3>
 <p>
-  <code>gzip</code> 缺失或为 <code>false</code> 时不压缩；<code>true</code> 使用默认压缩级别 6，整数
-  <code>1</code>–<code>9</code> 指定压缩级别。 RESPONSE、PROXY、SCRIPT 都可以启用：静态
-  <code>TEXT</code>/<code>BASE64</code> body 在候选快照发布前预压缩， <code>TEMPLATE</code> body
-  以及代理/脚本响应在最终 header 可用后通过共享的请求级 writer 流式压缩。 固定 MIME 白名单为
+  <code>gzip</code> 仅适用于 <code>PROXY</code> 和 <code>SCRIPT</code> Route；<code>RESPONSE</code>
+  Route 不支持配置 <code>gzip</code>（在 Console 和 native 编译阶段均会拒绝）。
+</p>
+<p>
+  对 <code>PROXY</code> 和 <code>SCRIPT</code> Route：<code>gzip</code> 缺失或为
+  <code>true</code> 时默认开启压缩（默认压缩级别 4），整数 <code>1</code>–<code>9</code>
+  指定压缩级别，显式配置 <code>false</code> 关闭压缩。压缩在最终 response header
+  可用后通过共享的请求级流式 writer 执行，要求已知 <code>Content-Length</code> 不少于 16 KiB（16384
+  字节；未带 <code>Content-Length</code> 的分块响应 直接按流式处理）。固定 MIME 白名单为
   <code>text/html</code
   >、<code>text/plain</code>、<code>text/css</code>、<code>text/javascript</code>、
-  <code>application/javascript</code
-  >、<code>application/json</code>、<code>application/xml</code>、<code>application/rss+xml</code>、
-  <code>application/wasm</code> 和 <code>image/svg+xml</code>，其他类型保持 identity。
+  <code>text/xml</code
+  >、<code>application/javascript</code>、<code>application/x-javascript</code>、<code>application/json</code>、<code>application/xml</code>、
+  <code>application/xhtml+xml</code>、<code>application/rss+xml</code>、<code
+    >application/wasm</code
+  >
+  和 <code>image/svg+xml</code>，其他类型保持 原样传输。
 </p>
 <p>
   启用后，access-server 根据 <code>Accept-Encoding</code> 中的
-  <code>gzip</code>、<code>identity</code>、<code>*</code> 和 <code>q</code> 权重选择表示； 未发送该
-  header 时返回 identity，两个表示都被显式拒绝时返回 406 <code>NOT_ACCEPTABLE</code>。满足转换条件的
-  响应会合并 <code>Vary: Accept-Encoding</code>；选择 gzip 时写
-  <code>Content-Encoding: gzip</code>。静态 <code>TEXT</code>/<code>BASE64</code> 响应保留 gzip 的
-  <code>Content-Length</code>，<code>TEMPLATE</code>、<code>PROXY</code>、<code>SCRIPT</code>
-  响应使用流式 writer 的 自动/chunked framing。实际转换时配置的强 ETag 会降为弱 ETag；HEAD
-  执行相同的编码选择并发送 对应 header，但不发送 body。
-</p>
-<p>
-  以下 RESPONSE 组合会在配置编译阶段被拒绝：空 body、1xx/204/205/206/304 status，以及同时 配置
-  <code>response_headers.Content-Encoding</code>。动态响应遇到不在白名单的 MIME 或已有编码时保持
-  原样传输。
+  <code>gzip</code>、<code>identity</code>、<code>*</code> 和 <code>q</code> 权重判断是否选择
+  <code>gzip</code>；未发送 <code>Accept-Encoding</code> 或客户端不接受
+  <code>gzip</code>（例如仅接受 <code>br</code>）时保持透传，不拦截请求 也不返回
+  406。满足转换条件的响应会合并 <code>Vary: Accept-Encoding</code>；实际选择 gzip 时写入
+  <code>Content-Encoding: gzip</code> 并使用自动/chunked framing，同时将强 ETag 降为弱
+  ETag。响应长度小于 16 KiB、不在 MIME 白名单内、已有 <code>Content-Encoding</code> 或携带
+  <code>Cache-Control: no-transform</code> 时保持 原样传输。
 </p>
 <h2 id="8-proxy-route">
   8. PROXY Route<a

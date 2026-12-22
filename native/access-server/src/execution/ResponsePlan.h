@@ -45,9 +45,6 @@ using PreparedResponseResult = Result<PreparedResponse>;
 [[nodiscard]] PreparedResponseResult prepare_response(const CompiledResponseRoute &response,
                                                       TemplateEvaluator evaluator);
 [[nodiscard]] ResponseContentCoding select_response_content_coding(const http::HttpHeaders &request_headers) noexcept;
-[[nodiscard]] Result<ResponseContentCoding> apply_response_gzip(const CompiledResponseRoute &response,
-                                                                const http::HttpHeaders &request_headers,
-                                                                PreparedResponse &prepared);
 
 } // namespace fiber::access_server
 

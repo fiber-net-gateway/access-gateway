@@ -115,19 +115,6 @@ async::Task<Result<void>> ResponseExecutor::execute(http::HttpExchange &exchange
     if (!prepared) {
         co_return std::unexpected(prepared.error());
     }
-    auto coding = apply_response_gzip(*route.response, exchange.request_headers(), *prepared);
-    if (!coding) {
-        if (coding.error().kind == Err::Kind::Exception && coding.error().exception.status == 406) {
-            if (!telemetry.response_headers().set("Vary", "Accept-Encoding")) {
-                co_return std::unexpected(Err::from_error(common::IoErr::NoMem));
-            }
-            telemetry.record_response_compression_not_acceptable();
-        }
-        co_return std::unexpected(coding.error());
-    }
-    if (route.response->gzip_level) {
-        telemetry.record_response_compression(*coding == ResponseContentCoding::Gzip);
-    }
     co_return co_await send_response(exchange, *prepared, options_.write_timeout, telemetry);
 }
 

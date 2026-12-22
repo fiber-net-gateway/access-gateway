@@ -1,5 +1,4 @@
 #include "ProjectConfigCompiler.h"
-#include "GzipEncoder.h"
 
 #include <fiber/common/util/Base64.h>
 
@@ -561,19 +560,6 @@ bool ascii_iequals(std::string_view left, std::string_view right) noexcept {
     return true;
 }
 
-bool contains_header(const StringConfigMap &headers, std::string_view name) noexcept {
-    for (const StringConfigEntry &header: headers) {
-        if (ascii_iequals(header.name, name)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool response_status_has_no_content(std::int32_t status) noexcept {
-    return (status >= 100 && status < 200) || status == 204 || status == 205 || status == 304;
-}
-
 std::expected<std::vector<CompiledTemplateEntry>, AccessConfigError>
 compile_context(const StringConfigMap &input, std::size_t route_index, ProjectCompileBudget &budget) {
     auto compiled = compile_templates(input, route_index, "context", budget);
@@ -732,16 +718,24 @@ std::expected<CompiledRoute, AccessConfigError> compile_route(std::string_view p
         return std::unexpected(route_error(AccessConfigErrorCode::InvalidCombination, route_index, "upstream_tls",
                                            "upstream_tls is only valid for PROXY routes"));
     }
+    if (source.gzip && *source.type == RouteType::Response) {
+        return std::unexpected(route_error(AccessConfigErrorCode::InvalidCombination, route_index, "gzip",
+                                           "gzip is only valid for PROXY and SCRIPT routes"));
+    }
 
     CompiledRoute route;
     route.path = *source.path;
     route.type = *source.type;
-    if (source.gzip && source.gzip->enabled) {
-        if (source.gzip->level < 1 || source.gzip->level > 9) {
-            return std::unexpected(route_error(AccessConfigErrorCode::InvalidField, route_index, "gzip",
-                                               "gzip compression level must be between 1 and 9"));
+    if (route.type == RouteType::Proxy || route.type == RouteType::Script) {
+        if (!source.gzip) {
+            route.gzip_level = kDefaultGzipLevel;
+        } else if (source.gzip->enabled) {
+            if (source.gzip->level < 1 || source.gzip->level > 9) {
+                return std::unexpected(route_error(AccessConfigErrorCode::InvalidField, route_index, "gzip",
+                                                   "gzip compression level must be between 1 and 9"));
+            }
+            route.gzip_level = source.gzip->level;
         }
-        route.gzip_level = source.gzip->level;
     }
     if (source.method) {
         if (!is_http_token(*source.method)) {
@@ -841,43 +835,6 @@ std::expected<CompiledRoute, AccessConfigError> compile_route(std::string_view p
             return std::unexpected(std::move(headers.error()));
         }
         response.response_headers = std::move(*headers);
-
-        if (source.gzip && source.gzip->enabled) {
-            if (response.body_kind == ResponseBodyKind::Template) {
-                if (response_status_has_no_content(response.status) || response.status == 206) {
-                    return std::unexpected(route_error(AccessConfigErrorCode::InvalidCombination, route_index, "gzip",
-                                                       "gzip is not supported for this response status"));
-                }
-                if (contains_header(source.response_headers, "Content-Encoding")) {
-                    return std::unexpected(route_error(AccessConfigErrorCode::InvalidCombination, route_index, "gzip",
-                                                       "gzip cannot be combined with a Content-Encoding header"));
-                }
-            } else {
-                if (!source.body || response.body.empty()) {
-                    return std::unexpected(route_error(AccessConfigErrorCode::InvalidCombination, route_index, "gzip",
-                                                       "gzip requires a non-empty response body"));
-                }
-                if (response_status_has_no_content(response.status) || response.status == 206) {
-                    return std::unexpected(route_error(AccessConfigErrorCode::InvalidCombination, route_index, "gzip",
-                                                       "gzip is not supported for this response status"));
-                }
-                if (contains_header(source.response_headers, "Content-Encoding")) {
-                    return std::unexpected(route_error(AccessConfigErrorCode::InvalidCombination, route_index, "gzip",
-                                                       "gzip cannot be combined with a Content-Encoding header"));
-                }
-                auto encoded = gzip_encode(response.body, source.gzip->level);
-                if (!encoded) {
-                    return std::unexpected(route_error(AccessConfigErrorCode::InvalidField, route_index, "gzip",
-                                                       "failed to precompress response body"));
-                }
-                auto accounted = budget.add_static_response(encoded->size(), route_index);
-                if (!accounted) {
-                    return std::unexpected(std::move(accounted.error()));
-                }
-                response.gzip_level = source.gzip->level;
-                response.gzip_body = std::move(*encoded);
-            }
-        }
         route.response.emplace(std::move(response));
     } else {
         route.max_client_body_size = source.max_client_body_size;

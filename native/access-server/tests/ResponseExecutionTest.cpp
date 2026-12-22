@@ -14,12 +14,9 @@
 #include "execution/ProxyResponsePlan.h"
 #include "execution/ResponsePlan.h"
 #include "execution/TemplateEvaluator.h"
-#include "routing/GzipEncoder.h"
-#include "support/ZlibReference.h"
 
 namespace {
 
-using fiber::access_server::apply_response_gzip;
 using fiber::access_server::CompiledHeaderTemplates;
 using fiber::access_server::CompiledResponseHeaderTemplate;
 using fiber::access_server::CompiledResponseRoute;
@@ -29,7 +26,6 @@ using fiber::access_server::Err;
 using fiber::access_server::ErrorResponder;
 using fiber::access_server::evaluate_template;
 using fiber::access_server::Exception;
-using fiber::access_server::gzip_encode;
 using fiber::access_server::is_java_filtered_response_header;
 using fiber::access_server::make_url_not_matched_exception;
 using fiber::access_server::parse_template;
@@ -97,24 +93,6 @@ CompiledHeaderTemplates compiled_headers(std::vector<CompiledTemplateEntry> entr
         EXPECT_TRUE(builder.insert(std::move(entry.name), std::move(entry.value)));
     }
     return std::move(builder).build();
-}
-
-std::optional<std::string> gunzip(std::string_view input) {
-    const fiber::test::ZlibReferenceResult result = fiber::test::zlib_reference_gunzip(input);
-    if (!result.ok || !result.stream_end) {
-        return std::nullopt;
-    }
-    return std::move(result.output);
-}
-
-std::string_view find_header(const fiber::access_server::PreparedResponse &response, std::string_view name) {
-    std::string_view matched;
-    for (const auto &header: response.headers) {
-        if (fiber::http::http_header_name_equals_ci(header.name, name)) {
-            matched = header.value.view();
-        }
-    }
-    return matched;
 }
 
 TEST(AccessResultTest, UsesJavaCompatibleStableExceptions) {
@@ -273,26 +251,6 @@ TEST(ResponsePlanTest, EvaluatesTemplateBodyAfterHeaders) {
     EXPECT_EQ(state.expressions, (std::vector<std::string>{"$request.method", "$path.id"}));
 }
 
-TEST(GzipEncoderTest, ProducesDeterministicRoundTrippableRfc1952Bytes) {
-    constexpr char kBody[] = "plain\0binary payload repeated repeated repeated";
-    const std::string body(kBody, sizeof(kBody) - 1);
-
-    auto first = gzip_encode(body, 6);
-    auto second = gzip_encode(body, 6);
-
-    ASSERT_TRUE(first);
-    ASSERT_TRUE(second);
-    EXPECT_EQ(*first, *second);
-    ASSERT_GE(first->size(), 10U);
-    EXPECT_EQ(static_cast<unsigned char>((*first)[0]), 0x1fU);
-    EXPECT_EQ(static_cast<unsigned char>((*first)[1]), 0x8bU);
-    // The in-tree zlib core follows zlib's OS_CODE (RFC 1952: 3 = Unix).
-    EXPECT_EQ(static_cast<unsigned char>((*first)[9]), 0x03U);
-    EXPECT_EQ(gunzip(*first), body);
-    EXPECT_FALSE(gzip_encode(body, 0));
-    EXPECT_FALSE(gzip_encode(body, 10));
-}
-
 TEST(ResponsePlanTest, NegotiatesGzipUsingRfcQualityAndWildcardRules) {
     struct Case {
         std::string_view value;
@@ -322,76 +280,6 @@ TEST(ResponsePlanTest, NegotiatesGzipUsingRfcQualityAndWildcardRules) {
     fiber::mem::BufPool pool;
     fiber::http::HttpHeaders absent(pool);
     EXPECT_EQ(select_response_content_coding(absent), ResponseContentCoding::Identity);
-}
-
-TEST(ResponsePlanTest, AppliesSelectedGzipVariantAndRepresentationHeaders) {
-    const std::string body = "compressible response response response response";
-    auto encoded = gzip_encode(body, 6);
-    ASSERT_TRUE(encoded);
-    const CompiledResponseRoute response{
-            .status = 200,
-            .body_kind = ResponseBodyKind::Text,
-            .body = body,
-            .gzip_level = 6,
-            .gzip_body = *encoded,
-            .response_headers =
-                    {
-                            response_header("Vary", "Origin"),
-                            response_header("vary", "Accept-Language"),
-                            response_header("ETag", R"("version-1")"),
-                    },
-    };
-    auto prepared = prepare_response(response, {});
-    ASSERT_TRUE(prepared);
-    fiber::mem::BufPool pool;
-    fiber::http::HttpHeaders headers(pool);
-    ASSERT_NE(headers.add("Accept-Encoding", "gzip, identity;q=0.5"), nullptr);
-
-    auto selected = apply_response_gzip(response, headers, *prepared);
-
-    ASSERT_TRUE(selected);
-    EXPECT_EQ(*selected, ResponseContentCoding::Gzip);
-    EXPECT_EQ(find_header(*prepared, "Content-Encoding"), "gzip");
-    EXPECT_EQ(find_header(*prepared, "Vary"), "Accept-Language, Accept-Encoding");
-    EXPECT_EQ(find_header(*prepared, "ETag"), R"(W/"version-1")");
-    EXPECT_EQ(gunzip(prepared->body_view()), body);
-}
-
-TEST(ResponsePlanTest, KeepsIdentityVariantAndRejectsWhenNoCodingIsAcceptable) {
-    const std::string body = "identity response";
-    auto encoded = gzip_encode(body, 1);
-    ASSERT_TRUE(encoded);
-    const CompiledResponseRoute response{
-            .status = 200,
-            .body_kind = ResponseBodyKind::Text,
-            .body = body,
-            .gzip_level = 1,
-            .gzip_body = *encoded,
-    };
-    auto prepared = prepare_response(response, {});
-    ASSERT_TRUE(prepared);
-    fiber::mem::BufPool identity_pool;
-    fiber::http::HttpHeaders identity_headers(identity_pool);
-
-    auto identity = apply_response_gzip(response, identity_headers, *prepared);
-
-    ASSERT_TRUE(identity);
-    EXPECT_EQ(*identity, ResponseContentCoding::Identity);
-    EXPECT_EQ(prepared->body_view(), body);
-    EXPECT_EQ(find_header(*prepared, "Vary"), "Accept-Encoding");
-    EXPECT_TRUE(find_header(*prepared, "Content-Encoding").empty());
-
-    fiber::mem::BufPool rejected_pool;
-    fiber::http::HttpHeaders rejected_headers(rejected_pool);
-    ASSERT_NE(rejected_headers.add("Accept-Encoding", "gzip;q=0, identity;q=0"), nullptr);
-    auto rejected_prepared = prepare_response(response, {});
-    ASSERT_TRUE(rejected_prepared);
-
-    auto rejected = apply_response_gzip(response, rejected_headers, *rejected_prepared);
-
-    ASSERT_FALSE(rejected);
-    EXPECT_EQ(rejected.error().exception.status, 406U);
-    EXPECT_EQ(rejected.error().exception.name, "NOT_ACCEPTABLE");
 }
 
 TEST(ResponsePlanTest, DiscardsAllConfiguredHeadersWhenAHeaderTemplateFails) {

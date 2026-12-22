@@ -53,7 +53,7 @@ test('creates independent RESPONSE and PROXY YAML route items', () => {
   assert.notEqual(response.id, proxy.id)
   assert.equal(response.format, 'yaml')
   assert.equal(proxy.format, 'yaml')
-  assert.match(response.source, /^gzip: true$/mu)
+  assert.doesNotMatch(response.source, /^gzip:/mu)
   assert.equal(analyzeRouteSource(response).type, 'RESPONSE')
   assert.equal(analyzeRouteSource(proxy).type, 'PROXY')
 
@@ -128,51 +128,45 @@ test('rejects a scalar response_headers block even though it is valid YAML synta
   )
 })
 
-test('accepts RESPONSE gzip booleans and levels supported by access-server', () => {
+test('accepts PROXY and SCRIPT gzip booleans and levels supported by access-server', () => {
   for (const gzip of ['true', 'false', '1', '9']) {
-    const body = gzip === 'false' ? '' : '\nbody: { type: TEXT, content: ok }'
     const result = analyzeRouteSource({
       id: crypto.randomUUID(),
       format: 'yaml',
-      source: `path: /\ntype: RESPONSE\nstatus: 200${body}\ngzip: ${gzip}`,
+      source: `path: /proxy\ntype: PROXY\nservice: users\ngzip: ${gzip}`,
     })
     assert.deepEqual(result.issues, [], gzip)
   }
+
+  for (const gzip of [true, false, 1, 9]) {
+    const script = analyzeRouteSource({
+      id: crypto.randomUUID(),
+      format: 'js',
+      path: '/script',
+      source: 'resp.send(200, "script")',
+      gzip,
+    })
+    assert.deepEqual(script.issues, [], String(gzip))
+  }
 })
 
-test('accepts gzip on dynamic routes and reports unsupported response combinations', () => {
-  for (const source of [
-    'path: /proxy\ntype: PROXY\nservice: users\ngzip: true',
-    'path: /template\ntype: RESPONSE\nstatus: 200\nbody: { type: TEMPLATE, content: value }\ngzip: true',
-  ]) {
-    const result = analyzeRouteSource({
-      id: crypto.randomUUID(),
-      format: 'yaml',
-      source,
-    })
-    assert.deepEqual(result.issues, [], source)
-  }
-  const script = analyzeRouteSource({
-    id: crypto.randomUUID(),
-    format: 'js',
-    path: '/script',
-    source: 'resp.send(200, "script")',
-    gzip: 1,
-  })
-  assert.deepEqual(script.issues, [])
-
+test('rejects invalid gzip scalars and any gzip configuration on RESPONSE routes', () => {
   const cases = [
-    { source: 'path: /\ntype: RESPONSE\ngzip: 10', code: 'INVALID_ROUTE_GZIP' },
-    { source: 'path: /\ntype: RESPONSE\ngzip: null', code: 'INVALID_ROUTE_GZIP' },
+    { source: 'path: /api\ntype: PROXY\nservice: users\ngzip: 10', code: 'INVALID_ROUTE_GZIP' },
+    { source: 'path: /api\ntype: PROXY\nservice: users\ngzip: null', code: 'INVALID_ROUTE_GZIP' },
     {
       source:
-        'path: /\ntype: RESPONSE\nstatus: 206\nbody: { type: TEXT, content: value }\ngzip: true',
-      code: 'ROUTE_GZIP_STATUS_CONFLICT',
+        'path: /\ntype: RESPONSE\nstatus: 200\nbody: { type: TEXT, content: value }\ngzip: true',
+      code: 'ROUTE_GZIP_ROUTE_TYPE_CONFLICT',
+    },
+    {
+      source: 'path: /\ntype: RESPONSE\nstatus: 200\ngzip: false',
+      code: 'ROUTE_GZIP_ROUTE_TYPE_CONFLICT',
     },
     {
       source:
-        'path: /\ntype: RESPONSE\nstatus: 200\nbody: { type: TEXT, content: value }\ngzip: true\nresponse_headers: { Content-Encoding: br }',
-      code: 'ROUTE_GZIP_CONTENT_ENCODING_CONFLICT',
+        'path: /template\ntype: RESPONSE\nstatus: 200\nbody: { type: TEMPLATE, content: value }\ngzip: 4',
+      code: 'ROUTE_GZIP_ROUTE_TYPE_CONFLICT',
     },
   ]
 

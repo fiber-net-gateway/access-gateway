@@ -408,6 +408,8 @@ struct CapturedProxyRequest {
     bool flush = false;
     bool template_evaluator_configured = false;
     bool response_content_type = false;
+    std::string response_content_type_value = "text/plain";
+    std::string response_content_encoding;
     std::string response_body = "proxied";
 };
 
@@ -461,7 +463,9 @@ capture_proxy_request(void *context, fiber::http::HttpExchange &exchange,
     const std::string_view kBody = capture.response_body;
     fiber::http::HttpHeaders &response_headers = telemetry.response_headers();
     if (!response_headers.set("X-Proxy-Fixture", "captured") ||
-        (capture.response_content_type && !response_headers.set("Content-Type", "text/plain")) ||
+        (capture.response_content_type && !response_headers.set("Content-Type", capture.response_content_type_value)) ||
+        (!capture.response_content_encoding.empty() &&
+         !response_headers.set("Content-Encoding", capture.response_content_encoding)) ||
         !telemetry.finalize_response_headers()) {
         co_return std::unexpected(Err::from_error(fiber::common::IoErr::NoMem));
     }
@@ -707,63 +711,131 @@ TEST(AccessRequestHandlerTest, JavaScriptRouteCanSendAnAsyncResponse) {
     EXPECT_EQ(response_body(response), "accepted");
 }
 
-TEST(AccessRequestHandlerTest, CompressesTemplateAndScriptResponsesThroughSharedWriter) {
+TEST(AccessRequestHandlerTest, CompressesScriptResponsesByDefaultAbove16KiB) {
     AccessScriptRuntime scripts;
-    constexpr std::string_view kTemplateBody = "template response with enough bytes for gzip";
-    RouteConfig template_route = response_route("/gzip-template", std::string(kTemplateBody));
-    template_route.gzip = fiber::access_server::ResponseGzipConfig{.enabled = true, .level = 6};
-    template_route.response_headers.push_back(StringConfigEntry{.name = "Content-Type", .value = "text/plain"});
-
-    RouteConfig script = script_route("/gzip-script", "resp.setHeader('Content-Type', 'text/plain'); resp.send(200, "
-                                                      "'script response with enough bytes for gzip');");
-    script.gzip = fiber::access_server::ResponseGzipConfig{.enabled = true, .level = 6};
+    const std::string large_body(16 * 1024, 's');
+    const std::string small_body(16 * 1024 - 1, 's');
+    RouteConfig default_large =
+            script_route("/gzip-script-default",
+                         "resp.setHeader('Content-Type', 'text/plain'); resp.send(200, '" + large_body + "');");
+    RouteConfig default_small =
+            script_route("/gzip-script-small",
+                         "resp.setHeader('Content-Type', 'text/plain'); resp.send(200, '" + small_body + "');");
+    RouteConfig disabled_large =
+            script_route("/gzip-script-disabled",
+                         "resp.setHeader('Content-Type', 'text/plain'); resp.send(200, '" + large_body + "');");
+    disabled_large.gzip = fiber::access_server::ResponseGzipConfig{.enabled = false};
 
     RouteConfigStore store(scripts.compiler_adapter());
-    publish(store, project({}, {std::move(template_route), std::move(script)}));
+    publish(store, project({}, {std::move(default_large), std::move(default_small), std::move(disabled_large)}));
 
-    const std::string template_response = run_request(store,
-                                                      "GET /gzip-template HTTP/1.1\r\n"
+    const std::string compressed_response = run_request(store,
+                                                        "GET /gzip-script-default HTTP/1.1\r\n"
+                                                        "Host: api.example.com\r\n"
+                                                        "Accept-Encoding: gzip\r\n"
+                                                        "Connection: close\r\n\r\n",
+                                                        scripts.request_adapter());
+    EXPECT_NE(compressed_response.find("Content-Encoding: gzip\r\n"), std::string::npos);
+    EXPECT_NE(compressed_response.find("Transfer-Encoding: chunked\r\n"), std::string::npos);
+    const auto compressed_wire_body = decode_chunked_body(compressed_response);
+    ASSERT_TRUE(compressed_wire_body);
+    EXPECT_EQ(gunzip_body(*compressed_wire_body), large_body);
+
+    const std::string small_response = run_request(store,
+                                                   "GET /gzip-script-small HTTP/1.1\r\n"
+                                                   "Host: api.example.com\r\n"
+                                                   "Accept-Encoding: gzip\r\n"
+                                                   "Connection: close\r\n\r\n",
+                                                   scripts.request_adapter());
+    EXPECT_TRUE(small_response.starts_with("HTTP/1.1 200 OK\r\n"));
+    EXPECT_EQ(small_response.find("Content-Encoding: gzip\r\n"), std::string::npos);
+    EXPECT_EQ(response_body(small_response), small_body);
+
+    const std::string disabled_response = run_request(store,
+                                                      "GET /gzip-script-disabled HTTP/1.1\r\n"
                                                       "Host: api.example.com\r\n"
                                                       "Accept-Encoding: gzip\r\n"
                                                       "Connection: close\r\n\r\n",
                                                       scripts.request_adapter());
-    EXPECT_NE(template_response.find("Content-Encoding: gzip\r\n"), std::string::npos);
-    EXPECT_NE(template_response.find("Transfer-Encoding: chunked\r\n"), std::string::npos);
-    const auto template_wire_body = decode_chunked_body(template_response);
-    ASSERT_TRUE(template_wire_body);
-    EXPECT_EQ(gunzip_body(*template_wire_body), kTemplateBody);
-
-    const std::string script_response = run_request(store,
-                                                    "GET /gzip-script HTTP/1.1\r\n"
-                                                    "Host: api.example.com\r\n"
-                                                    "Accept-Encoding: gzip\r\n"
-                                                    "Connection: close\r\n\r\n",
-                                                    scripts.request_adapter());
-    EXPECT_NE(script_response.find("Content-Encoding: gzip\r\n"), std::string::npos);
-    const auto script_wire_body = decode_chunked_body(script_response);
-    ASSERT_TRUE(script_wire_body);
-    EXPECT_EQ(gunzip_body(*script_wire_body), "script response with enough bytes for gzip");
+    EXPECT_TRUE(disabled_response.starts_with("HTTP/1.1 200 OK\r\n"));
+    EXPECT_EQ(disabled_response.find("Content-Encoding: gzip\r\n"), std::string::npos);
+    EXPECT_EQ(response_body(disabled_response), large_body);
 }
 
-TEST(AccessRequestHandlerTest, CompressesProxyAdapterResponseThroughSharedWriter) {
-    RouteConfig route = proxy_route("/gzip-proxy");
-    route.gzip = fiber::access_server::ResponseGzipConfig{.enabled = true, .level = 6};
+TEST(AccessRequestHandlerTest, CompressesProxyResponsesByDefaultAbove16KiBAndBypassesBrotliOnlyRequests) {
+    RouteConfig default_route = proxy_route("/gzip-proxy");
+    RouteConfig disabled_route = proxy_route("/gzip-proxy-disabled");
+    disabled_route.gzip = fiber::access_server::ResponseGzipConfig{.enabled = false};
     RouteConfigStore store;
-    publish(store, project({}, {std::move(route)}));
+    publish(store, project({}, {std::move(default_route), std::move(disabled_route)}));
 
-    CapturedProxyRequest capture;
-    capture.response_content_type = true;
-    capture.response_body = "proxied response with enough bytes for gzip";
-    const std::string response = run_request(store,
-                                             "GET /gzip-proxy HTTP/1.1\r\n"
-                                             "Host: api.example.com\r\n"
-                                             "Accept-Encoding: gzip\r\n"
-                                             "Connection: close\r\n\r\n",
-                                             {}, {}, proxy_adapter(capture));
-    EXPECT_NE(response.find("Content-Encoding: gzip\r\n"), std::string::npos);
-    const auto wire_body = decode_chunked_body(response);
-    ASSERT_TRUE(wire_body);
-    EXPECT_EQ(gunzip_body(*wire_body), capture.response_body);
+    const std::string large_body(16 * 1024, 'p');
+    for (const std::string_view mime: {"text/plain", "text/xml", "application/x-javascript", "application/xhtml+xml"}) {
+        SCOPED_TRACE(mime);
+        CapturedProxyRequest capture;
+        capture.response_content_type = true;
+        capture.response_content_type_value = std::string(mime);
+        capture.response_body = large_body;
+        const std::string response = run_request(store,
+                                                 "GET /gzip-proxy HTTP/1.1\r\n"
+                                                 "Host: api.example.com\r\n"
+                                                 "Accept-Encoding: gzip\r\n"
+                                                 "Connection: close\r\n\r\n",
+                                                 {}, {}, proxy_adapter(capture));
+        EXPECT_NE(response.find("Content-Encoding: gzip\r\n"), std::string::npos);
+        const auto wire_body = decode_chunked_body(response);
+        ASSERT_TRUE(wire_body);
+        EXPECT_EQ(gunzip_body(*wire_body), large_body);
+    }
+
+    {
+        CapturedProxyRequest small_capture;
+        small_capture.response_content_type = true;
+        small_capture.response_body = std::string(16 * 1024 - 1, 'p');
+        const std::string response = run_request(store,
+                                                 "GET /gzip-proxy HTTP/1.1\r\n"
+                                                 "Host: api.example.com\r\n"
+                                                 "Accept-Encoding: gzip\r\n"
+                                                 "Connection: close\r\n\r\n",
+                                                 {}, {}, proxy_adapter(small_capture));
+        EXPECT_TRUE(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        EXPECT_EQ(response.find("Content-Encoding: gzip\r\n"), std::string::npos);
+        EXPECT_EQ(response_body(response), small_capture.response_body);
+    }
+
+    {
+        CapturedProxyRequest disabled_capture;
+        disabled_capture.response_content_type = true;
+        disabled_capture.response_body = large_body;
+        const std::string response = run_request(store,
+                                                 "GET /gzip-proxy-disabled HTTP/1.1\r\n"
+                                                 "Host: api.example.com\r\n"
+                                                 "Accept-Encoding: gzip\r\n"
+                                                 "Connection: close\r\n\r\n",
+                                                 {}, {}, proxy_adapter(disabled_capture));
+        EXPECT_TRUE(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        EXPECT_EQ(response.find("Content-Encoding: gzip\r\n"), std::string::npos);
+        EXPECT_EQ(response_body(response), large_body);
+    }
+
+    {
+        // Clients accepting only br (or rejecting gzip and identity) must be
+        // forwarded to upstream without a gateway-generated 406.
+        CapturedProxyRequest br_capture;
+        br_capture.response_content_type = true;
+        br_capture.response_content_encoding = "br";
+        br_capture.response_body = large_body;
+        const std::string response = run_request(store,
+                                                 "GET /gzip-proxy HTTP/1.1\r\n"
+                                                 "Host: api.example.com\r\n"
+                                                 "Accept-Encoding: br, *;q=0\r\n"
+                                                 "Connection: close\r\n\r\n",
+                                                 {}, {}, proxy_adapter(br_capture));
+        EXPECT_TRUE(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        EXPECT_NE(response.find("Content-Encoding: br\r\n"), std::string::npos);
+        EXPECT_EQ(response.find("Content-Encoding: gzip\r\n"), std::string::npos);
+        EXPECT_EQ(response_body(response), large_body);
+    }
 }
 
 TEST(AccessRequestHandlerTest, JavaScriptRouteMapsVoidAndExceptionResults) {

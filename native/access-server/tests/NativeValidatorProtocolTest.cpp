@@ -30,8 +30,7 @@ TEST(NativeValidatorProtocolTest, CompilesProjectPayloadWithConfigAndValidationC
             "path": "/health",
             "type": "RESPONSE",
             "status": 200,
-            "body": {"type": "TEXT", "content": "ok"},
-            "gzip": true
+            "body": {"type": "TEXT", "content": "ok"}
         }]
     })";
 
@@ -45,8 +44,8 @@ TEST(NativeValidatorProtocolTest, CompilesProjectPayloadWithConfigAndValidationC
     EXPECT_NE(response.find(R"("staticResponseBytes":)"), std::string::npos) << response;
 }
 
-TEST(NativeValidatorProtocolTest, CompilesDynamicResponseGzipCombination) {
-    constexpr std::string_view payload = R"({
+TEST(NativeValidatorProtocolTest, RejectsGzipOnResponseRoutesAndAcceptsProxyGzip) {
+    constexpr std::string_view response_payload = R"({
         "version": 4,
         "host": {"example.com": {}},
         "routes": [{
@@ -58,10 +57,27 @@ TEST(NativeValidatorProtocolTest, CompilesDynamicResponseGzipCombination) {
         }]
     })";
 
-    const std::string response =
-            fiber::access_server::process_native_validator_request(request("project_route", "example", payload));
-    EXPECT_NE(response.find(R"("valid":true)"), std::string::npos) << response;
-    EXPECT_NE(response.find(R"("routeCount":1)"), std::string::npos) << response;
+    const std::string rejected = fiber::access_server::process_native_validator_request(
+            request("project_route", "example", response_payload));
+    EXPECT_NE(rejected.find(R"("valid":false)"), std::string::npos) << rejected;
+    EXPECT_NE(rejected.find(R"("code":"invalid_combination")"), std::string::npos) << rejected;
+    EXPECT_NE(rejected.find(R"("field":"routes[0].gzip")"), std::string::npos) << rejected;
+
+    constexpr std::string_view proxy_payload = R"({
+        "version": 4,
+        "host": {"example.com": {}},
+        "routes": [{
+            "path": "/api/*",
+            "type": "PROXY",
+            "service": "orders",
+            "gzip": false
+        }]
+    })";
+
+    const std::string accepted =
+            fiber::access_server::process_native_validator_request(request("project_route", "example", proxy_payload));
+    EXPECT_NE(accepted.find(R"("valid":true)"), std::string::npos) << accepted;
+    EXPECT_NE(accepted.find(R"("routeCount":1)"), std::string::npos) << accepted;
 }
 
 TEST(NativeValidatorProtocolTest, ReturnsStructuredCompiledModelErrors) {

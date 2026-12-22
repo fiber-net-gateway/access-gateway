@@ -138,65 +138,6 @@ void parse_accept_encoding(std::string_view value, EncodingPreferences &preferen
     }
 }
 
-bool has_vary_token(std::string_view value, std::string_view expected) noexcept {
-    std::size_t start = 0;
-    while (start <= value.size()) {
-        const std::size_t comma = value.find(',', start);
-        const std::string_view token =
-                trim_ows(value.substr(start, comma == std::string_view::npos ? std::string_view::npos : comma - start));
-        if (token == "*" || ascii_iequals(token, expected)) {
-            return true;
-        }
-        if (comma == std::string_view::npos) {
-            return false;
-        }
-        start = comma + 1;
-    }
-    return false;
-}
-
-EvaluatedHeader *find_header(std::vector<EvaluatedHeader> &headers, std::string_view name) noexcept {
-    EvaluatedHeader *matched = nullptr;
-    for (EvaluatedHeader &header: headers) {
-        if (ascii_iequals(header.name, name)) {
-            matched = &header;
-        }
-    }
-    // HttpHeaders::set applies configured response headers in source order, so
-    // the last ASCII-case-insensitive duplicate is the effective value.
-    return matched;
-}
-
-void merge_vary_accept_encoding(std::vector<EvaluatedHeader> &headers) {
-    EvaluatedHeader *vary = find_header(headers, "Vary");
-    if (!vary) {
-        constexpr std::string_view kName = "Vary";
-        constexpr std::string_view kLowcaseName = "vary";
-        headers.push_back({
-                .name = kName,
-                .lowcase_name = kLowcaseName,
-                .name_hash = http::http_header_name_hash(kLowcaseName),
-                .value = EvaluatedTemplate::borrowed("Accept-Encoding"),
-        });
-        return;
-    }
-    if (has_vary_token(vary->value.view(), "Accept-Encoding")) {
-        return;
-    }
-    std::string &value = vary->value.materialize();
-    if (!value.empty()) {
-        value.append(", ");
-    }
-    value.append("Accept-Encoding");
-}
-
-void weaken_strong_etag(std::vector<EvaluatedHeader> &headers) {
-    EvaluatedHeader *etag = find_header(headers, "ETag");
-    if (etag && !etag->value.view().empty() && etag->value.view().front() == '"') {
-        etag->value.materialize().insert(0, "W/");
-    }
-}
-
 } // namespace
 
 bool is_valid_http_header_name(std::string_view name) noexcept {
@@ -256,7 +197,7 @@ PreparedResponseResult prepare_response(const CompiledResponseRoute &response, T
     PreparedResponse prepared;
     prepared.status = response.status;
 
-    prepared.headers.reserve(response.response_headers.size() + (response.gzip_level ? 2U : 0U));
+    prepared.headers.reserve(response.response_headers.size());
     for (const CompiledResponseHeaderTemplate &header: response.response_headers) {
         auto value = evaluate_template(header.value, evaluator);
         if (!value) {
@@ -323,40 +264,6 @@ ResponseContentCoding select_response_content_coding(const http::HttpHeaders &re
         return ResponseContentCoding::NotAcceptable;
     }
     return gzip > 0 && gzip >= identity ? ResponseContentCoding::Gzip : ResponseContentCoding::Identity;
-}
-
-Result<ResponseContentCoding> apply_response_gzip(const CompiledResponseRoute &response,
-                                                  const http::HttpHeaders &request_headers,
-                                                  PreparedResponse &prepared) {
-    if (!response.gzip_level) {
-        return ResponseContentCoding::Identity;
-    }
-    if (response.gzip_body.empty()) {
-        return std::unexpected(Err::from_exception(Exception::unknown("compiled gzip body is missing")));
-    }
-    if (find_header(prepared.headers, "Content-Encoding")) {
-        return std::unexpected(Err::from_exception(Exception::unknown("gzip response has Content-Encoding")));
-    }
-
-    const ResponseContentCoding coding = select_response_content_coding(request_headers);
-    if (coding == ResponseContentCoding::NotAcceptable) {
-        return std::unexpected(Err::from_exception(Exception::not_acceptable()));
-    }
-
-    merge_vary_accept_encoding(prepared.headers);
-    weaken_strong_etag(prepared.headers);
-    if (coding == ResponseContentCoding::Gzip) {
-        constexpr std::string_view kName = "Content-Encoding";
-        constexpr std::string_view kLowcaseName = "content-encoding";
-        prepared.headers.push_back({
-                .name = kName,
-                .lowcase_name = kLowcaseName,
-                .name_hash = http::http_header_name_hash(kLowcaseName),
-                .value = EvaluatedTemplate::borrowed("gzip"),
-        });
-        prepared.body = EvaluatedTemplate::borrowed(response.gzip_body);
-    }
-    return coding;
 }
 
 } // namespace fiber::access_server
