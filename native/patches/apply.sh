@@ -9,7 +9,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 submodule="${repo_root}/third_party/fiber-gateway-cpp"
-pinned="f5777285829fe51134293b14c5225eb661373b2e"
+pinned="f332acfaf7924e07059875aa7d0bfd80f47a6670"
 
 cd "${submodule}"
 rev="$(git rev-parse HEAD)"

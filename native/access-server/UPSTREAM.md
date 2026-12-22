@@ -10,7 +10,7 @@ HTTP, JSON/script, Nacos, CAT, and Prometheus modules are consumed from the pinn
 historical application import revision.
 
 The current reusable Fiber dependency is pinned at
-`f5777285829fe51134293b14c5225eb661373b2e` (upstream `master`, fetched 2026-12-11). The pinned
+`f332acfaf7924e07059875aa7d0bfd80f47a6670` (upstream `master`, fetched 2026-12-22). The pinned
 revision carries one repository-owned compatibility patch — the glibc 2.17 regex-cache
 `thread_local` destructor removal (`native/patches/0001`, see `native/patches/README.md`); the
 historical TLS dynamic-credential lifetime defect
@@ -19,6 +19,33 @@ briefly patched against `f832d5458d3bfca1cefa45a4c7a6cb1cd0662f23`, is fixed ups
 The repository-owned regression
 `ProxyExecutorTest.StreamsChunkedUpstreamWhoseFramingArrivesSeparatelyFromPayload` still guards
 the HTTP/1 chunked split-framing fix from the application side.
+The reviewed update range from the previous pin is
+`f5777285829fe51134293b14c5225eb661373b2e..f332acfaf7924e07059875aa7d0bfd80f47a6670` (seven
+commits, six non-merge, fast-forward, fetched 2026-12-22). Its library core is `d7ae2dd1`, which
+exposes connection and TLS metadata on `HttpExchange`. `include/fiber/http/HttpConnectionInfo.h` adds
+`HttpConnectionInfo` — local and remote socket addresses, a process-wide monotonic `connection_id`,
+the transport kind, and the negotiated TLS version, cipher suite, SNI, and ALPN — and `HttpExchange`
+gains `connection_info()`, `local_addr()`, `is_tls()`, `tls_info()`, `connection_id()`,
+`connection_requests()`, and `stream_id()`. All three server protocols fill it before the handler
+runs: HTTP/1 numbers the requests of a connection and ends the connection when the TLS strings cannot
+be copied into the exchange pool (an allocation failure only), HTTP/2 numbers peer request streams,
+and HTTP/3 numbers request streams per connection and supplies the TLS fields once the handshake has
+progressed far enough. `TcpTransport` and `TlsTransport` resolve the local socket address with one
+`getsockname()` per accepted connection, and `HttpTransport` adds the `local_addr()`, `is_tls()`, and
+`tls_info()` virtuals with inert defaults, so existing transports compile unchanged.
+`tls_protocol_version_name()` and `tls_cipher_suite_name()` return the nginx `$ssl_protocol` /
+`$ssl_cipher` spellings ("TLSv1.3", "TLS_AES_256_GCM_SHA384"). `http_script` adds the constants
+`$conn.local_addr`, `$conn.local_port`, `$conn.id`, `$conn.requests`, `$conn.stream_id`,
+`$conn.transport`, `$tls.version`, `$tls.cipher`, `$tls.sni`, `$tls.alpn`, `$tls.session_resumed`,
+and `$tls.early_data`; the `$tls.*` constants are `null` on plaintext listeners. `$conn.scheme` and
+`$conn.tls` keep their previous values: upstream's two-argument `ScriptExchangeCtx` constructor now
+derives them from the transport, but access-server builds its own `ScriptConnectionInfo` in
+`ScriptExecutionContext`, which this range leaves unchanged. The remaining commits (`75476c1b`, `bb83dca9`,
+`c4b397dd`, merged as PR #59) add static-file serving with a thread-pool file I/O path to the
+`lite_nginx` application; that code belongs to the `lite_nginx` target and is not linked into
+access-server. access-server needs no source adaptation for this range: it reads the exchange through
+the unchanged accessors and names none of the new constants. `native/patches/0001` still applies
+unchanged because the range does not touch `src/script/std/RegexCache.cpp`.
 The reviewed update range from the previous pin is
 `676fe1f41440fadded2df5be6503d8c25de6f9da..f5777285829fe51134293b14c5225eb661373b2e` (one
 non-merge commit, fast-forward, fetched 2026-12-11). `f5777285` adds the script constant
