@@ -37,15 +37,18 @@ progressed far enough. `TcpTransport` and `TlsTransport` resolve the local socke
 `$ssl_cipher` spellings ("TLSv1.3", "TLS_AES_256_GCM_SHA384"). `http_script` adds the constants
 `$conn.local_addr`, `$conn.local_port`, `$conn.id`, `$conn.requests`, `$conn.stream_id`,
 `$conn.transport`, `$tls.version`, `$tls.cipher`, `$tls.sni`, `$tls.alpn`, `$tls.session_resumed`,
-and `$tls.early_data`; the `$tls.*` constants are `null` on plaintext listeners. `$conn.scheme` and
-`$conn.tls` keep their previous values: upstream's two-argument `ScriptExchangeCtx` constructor now
-derives them from the transport, but access-server builds its own `ScriptConnectionInfo` in
-`ScriptExecutionContext`, which this range leaves unchanged. The remaining commits (`75476c1b`, `bb83dca9`,
-`c4b397dd`, merged as PR #59) add static-file serving with a thread-pool file I/O path to the
-`lite_nginx` application; that code belongs to the `lite_nginx` target and is not linked into
-access-server. access-server needs no source adaptation for this range: it reads the exchange through
-the unchanged accessors and names none of the new constants. `native/patches/0001` still applies
-unchanged because the range does not touch `src/script/std/RegexCache.cpp`.
+and `$tls.early_data`; the `$tls.*` constants are `null` on plaintext listeners. access-server builds its own
+`ScriptConnectionInfo` in `ScriptExecutionContext` because it attaches the request body, so it mirrors the
+rule of upstream's two-argument `ScriptExchangeCtx` constructor: transport security decides `$conn.tls`, and
+`$conn.scheme` is the request's `:scheme` or, for HTTP/1.x which has none, `https` or `http` by the serving
+transport. Before this pin that rule read only `:scheme`, which reported an empty scheme and `tls=false` for
+every HTTP/1.x request, TLS listener included;
+`AccessRequestHandlerTest.DerivesConnectionSchemeAndTlsFromTheServingTransport` covers both listeners. The
+remaining commits (`75476c1b`, `bb83dca9`, `c4b397dd`, merged as PR #59) add static-file serving with a
+thread-pool file I/O path to the `lite_nginx` application; that code belongs to the `lite_nginx` target and is
+not linked into access-server. No other access-server source needed adapting: the rest of the product reads
+the exchange through unchanged accessors and names none of the new constants. `native/patches/0001` still
+applies unchanged because the range does not touch `src/script/std/RegexCache.cpp`.
 The reviewed update range from the previous pin is
 `676fe1f41440fadded2df5be6503d8c25de6f9da..f5777285829fe51134293b14c5225eb661373b2e` (one
 non-merge commit, fast-forward, fetched 2026-12-11). `f5777285` adds the script constant

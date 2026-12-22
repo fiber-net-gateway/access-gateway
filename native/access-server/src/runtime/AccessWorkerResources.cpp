@@ -76,7 +76,7 @@ async::Task<void> AccessWorkerResources::shutdown() noexcept {
     initialized_ = false;
 }
 
-async::Task<void> AccessWorkerResources::handle(http::HttpExchange &exchange, bool connection_secure) noexcept {
+async::Task<void> AccessWorkerResources::handle(http::HttpExchange &exchange) noexcept {
     // Edge-proxy header synthesis must precede telemetry construction: client
     // metadata resolution, host entry policy, script conditions, gray
     // matching, and upstream forwarding all read these headers. Runs for
@@ -93,11 +93,11 @@ async::Task<void> AccessWorkerResources::handle(http::HttpExchange &exchange, bo
     // non-const here, so mutating through the reference is defined behavior.
     // TODO(upstream): replace with a mutable accessor on HttpExchange.
     if (!apply_network_entry_headers(const_cast<http::HttpHeaders &>(exchange.request_headers()),
-                                     exchange.remote_addr().ip(), network_entry_, connection_secure)) {
+                                     exchange.remote_addr().ip(), network_entry_, exchange.is_tls())) {
         co_return;
     }
     AccessServerMetrics::Worker &worker = metrics_.worker(event::EventLoop::current().group_index());
-    AccessRequestTelemetry telemetry(exchange, &worker, cat_client_, &client_metadata_resolver_, connection_secure);
+    AccessRequestTelemetry telemetry(exchange, &worker, cat_client_, &client_metadata_resolver_);
     telemetry.attach_script_services(script_http_services_);
     if (!http3_alt_svc_.empty()) {
         (void) telemetry.response_headers().set("Alt-Svc", http3_alt_svc_);

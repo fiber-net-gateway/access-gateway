@@ -39,11 +39,10 @@ const ClientMetadataResolver &default_client_metadata_resolver() noexcept {
 
 AccessRequestTelemetry::AccessRequestTelemetry(http::HttpExchange &exchange, AccessServerMetrics::Worker *metrics,
                                                cat::CatClient *cat_client,
-                                               const ClientMetadataResolver *client_metadata_resolver,
-                                               bool connection_secure) noexcept :
+                                               const ClientMetadataResolver *client_metadata_resolver) noexcept :
     execution_(exchange), response_writer_(http::make_http_response_writer(exchange)),
     client_metadata_((client_metadata_resolver ? *client_metadata_resolver : default_client_metadata_resolver())
-                             .resolve(exchange, connection_secure)),
+                             .resolve(exchange)),
     trace_(exchange.pool()), trace_services_(trace_),
     observability_(exchange, metrics, cat_client, client_metadata_, trace_) {
     // Trace constants ($context / $header.traceparent) resolve through the

@@ -80,7 +80,7 @@ common::IoResult<void> AccessServer::bind(const net::SocketAddress &address, con
             .http2 = {.enable_connect_protocol = true},
             .http1 = make_http1_options(),
             .allow_http1 = true,
-            .handler = [this](http::HttpExchange &exchange) { return worker_resources_.handle(exchange, true); },
+            .handler = [this](http::HttpExchange &exchange) { return worker_resources_.handle(exchange); },
     });
     if (tls_endpoint_ == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -95,7 +95,7 @@ common::IoResult<void> AccessServer::bind(const net::SocketAddress &address, con
                 // Permit UDP overlap between generations even with one worker.
                 // QUIC state is not migrated: HTTP/3 may fail throughout overlap.
                 .http3 = {.udp = {.reuse_port = true}, .enable_connect_protocol = true},
-                .handler = [this](http::HttpExchange &exchange) { return worker_resources_.handle(exchange, true); },
+                .handler = [this](http::HttpExchange &exchange) { return worker_resources_.handle(exchange); },
         });
         if (http3_endpoint_ == nullptr) {
             return std::unexpected(common::IoErr::NoMem);
@@ -119,7 +119,7 @@ common::IoResult<void> AccessServer::bind_plain(const net::SocketAddress &addres
             .address = address,
             .listen = options,
             .http1 = make_http1_options(),
-            .handler = [this](http::HttpExchange &exchange) { return worker_resources_.handle(exchange, false); },
+            .handler = [this](http::HttpExchange &exchange) { return worker_resources_.handle(exchange); },
     });
     if (plain_endpoint_ == nullptr) {
         return std::unexpected(common::IoErr::NoMem);

@@ -84,9 +84,9 @@ class ClientMetadataResolver {
 public:
     explicit ClientMetadataResolver(ClientMetadataResolverOptions options = {}) noexcept;
 
-    // The exchange overload takes the listener's per-request security so a
-    // single resolver can serve both the TLS and the plaintext listener.
-    [[nodiscard]] ClientMetadata resolve(const http::HttpExchange &exchange, bool connection_secure) const noexcept;
+    // The exchange overload reads the serving connection's security from the
+    // exchange's connection info, so one resolver serves every listener.
+    [[nodiscard]] ClientMetadata resolve(const http::HttpExchange &exchange) const noexcept;
     [[nodiscard]] ClientMetadata resolve(const net::SocketAddress &peer,
                                          const http::HttpHeaders &headers) const noexcept;
     [[nodiscard]] const ClientMetadataResolverOptions &options() const noexcept { return options_; }

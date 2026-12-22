@@ -20,6 +20,7 @@
 #include <fiber/http/Http1Connection.h>
 #include <fiber/http/HttpBodySpec.h>
 #include <fiber/http/HttpHeaderHash.h>
+#include <fiber/tls/TlsInfo.h>
 #include "HttpTransportStub.h"
 #include "execution/AccessRequestHandler.h"
 #include "observability/AccessRequestTelemetry.h"
@@ -70,8 +71,10 @@ private:
 
 class RecordingTransport final : public fiber::test::HttpTransportStub {
 public:
-    RecordingTransport(fiber::event::EventLoop &loop, std::string input, std::string &output) :
-        loop_(loop), input_(std::move(input)), output_(output) {}
+    // secure=true answers the two transport queries Http1Connection copies into the
+    // exchange's connection info, which models a TLS listener without a handshake.
+    RecordingTransport(fiber::event::EventLoop &loop, std::string input, std::string &output, bool secure = false) :
+        loop_(loop), input_(std::move(input)), output_(output), secure_(secure) {}
 
     fiber::async::Task<fiber::common::IoResult<void>> shutdown(std::chrono::milliseconds) override {
         co_return fiber::common::IoResult<void>{};
@@ -122,6 +125,16 @@ public:
     [[nodiscard]] int fd() const noexcept override { return -1; }
     [[nodiscard]] std::string_view negotiated_alpn() const noexcept override { return {}; }
     [[nodiscard]] const fiber::net::SocketAddress &remote_addr() const noexcept override { return remote_addr_; }
+    [[nodiscard]] bool is_tls() const noexcept override { return secure_; }
+    [[nodiscard]] std::optional<fiber::tls::TlsInfoView> tls_info() const noexcept override {
+        if (!secure_) {
+            return std::nullopt;
+        }
+        return fiber::tls::TlsInfoView{
+                .version = fiber::tls::TlsProtocolVersion::Tls13,
+                .cipher = fiber::tls::TlsCipherSuiteId::TlsAes128GcmSha256,
+        };
+    }
     [[nodiscard]] fiber::event::EventLoop &loop() const noexcept override { return loop_; }
 
 private:
@@ -131,6 +144,7 @@ private:
     fiber::net::SocketAddress remote_addr_{};
     std::size_t input_offset_ = 0;
     bool closed_ = false;
+    bool secure_ = false;
 };
 
 fiber::async::DetachedTask run_request_on_loop(fiber::event::EventLoop *loop, const RouteConfigStore *store,
@@ -139,13 +153,12 @@ fiber::async::DetachedTask run_request_on_loop(fiber::event::EventLoop *loop, co
                                                ClientMetadataResolverOptions client_metadata_options,
                                                bool connection_secure, std::string request, std::string *output,
                                                std::promise<void> *done) {
-    auto transport = std::make_unique<RecordingTransport>(*loop, std::move(request), *output);
+    auto transport = std::make_unique<RecordingTransport>(*loop, std::move(request), *output, connection_secure);
     AccessRequestHandler access_handler(store->snapshot_provider(), script_adapter, options, proxy_adapter);
     ClientMetadataResolver client_metadata_resolver(std::move(client_metadata_options));
-    fiber::http::HttpHandler handler = [&access_handler, &client_metadata_resolver, connection_secure](
+    fiber::http::HttpHandler handler = [&access_handler, &client_metadata_resolver](
                                                fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
-        fiber::access_server::AccessRequestTelemetry telemetry(exchange, nullptr, nullptr, &client_metadata_resolver,
-                                                               connection_secure);
+        fiber::access_server::AccessRequestTelemetry telemetry(exchange, nullptr, nullptr, &client_metadata_resolver);
         co_await access_handler.handle(exchange, telemetry);
     };
     fiber::http::Http1Connection connection(std::move(transport), handler, {});
@@ -187,6 +200,9 @@ ClientMetadataResolverOptions legacy_client_metadata_options() {
     };
 }
 
+// connection_secure models a TLS listener through the recording transport. The
+// product reads the serving connection's security from the exchange, the way it
+// does for a real listener, so nothing else in the harness needs the flag.
 std::string run_request(const RouteConfigStore &store, std::string request,
                         AccessRequestScriptAdapter script_adapter = {}, AccessRequestHandlerOptions options = {},
                         AccessProxyAdapter proxy_adapter = {},
@@ -1325,6 +1341,34 @@ TEST(AccessRequestHandlerTest, DirectTlsListenerIsHttpsWithoutForwardingHeaders)
                                              {}, {}, {}, std::move(metadata_options), /*connection_secure=*/true);
     EXPECT_TRUE(response.starts_with("HTTP/1.1 200 "));
     EXPECT_EQ(response_body(response), "ready");
+}
+
+// $conn.scheme and $conn.tls describe the connection that served the request. HTTP/1.x has no
+// :scheme pseudo-header, so a rule that reads only :scheme reported an empty scheme and
+// tls=false for every HTTP/1.x request, TLS listener included.
+TEST(AccessRequestHandlerTest, DerivesConnectionSchemeAndTlsFromTheServingTransport) {
+    AccessScriptRuntime scripts;
+    RouteConfig describe =
+            response_route("/describe", "scheme=${$conn.scheme};tls=${$conn.tls};version=[${$tls.version}]");
+    RouteConfig secure_route = response_route("/gated", "secure");
+    secure_route.condition = "$conn.tls";
+    RouteConfig plain_route = response_route("/gated", "plain");
+
+    RouteConfigStore store(scripts.compiler_adapter());
+    publish(store, project({}, {std::move(describe), std::move(secure_route), std::move(plain_route)}));
+
+    const auto body_for = [&](bool connection_secure, std::string_view path) {
+        std::string request = "GET ";
+        request.append(path);
+        request.append(" HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n");
+        return response_body(run_request(store, std::move(request), scripts.request_adapter(), {}, {},
+                                         ClientMetadataResolverOptions{}, connection_secure));
+    };
+
+    EXPECT_EQ(body_for(false, "/describe"), "scheme=http;tls=false;version=[]");
+    EXPECT_EQ(body_for(true, "/describe"), "scheme=https;tls=true;version=[TLSv1.3]");
+    EXPECT_EQ(body_for(false, "/gated"), "plain");
+    EXPECT_EQ(body_for(true, "/gated"), "secure");
 }
 
 TEST(AccessRequestHandlerTest, DiscardsRouteHeadersOnLivePreparationErrors) {

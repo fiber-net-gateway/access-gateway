@@ -57,9 +57,10 @@ public:
 
     [[nodiscard]] async::Task<common::IoResult<void>> initialize() noexcept;
     [[nodiscard]] async::Task<void> shutdown() noexcept;
-    // connection_secure is per-listener: the TLS server passes true, the
-    // plaintext server false, so client metadata observes the real scheme.
-    [[nodiscard]] async::Task<void> handle(http::HttpExchange &exchange, bool connection_secure) noexcept;
+    // The serving connection's security comes from the exchange's connection
+    // info, so every listener (TLS, HTTP/3, and plaintext) shares this entry
+    // point and client metadata observes the real scheme.
+    [[nodiscard]] async::Task<void> handle(http::HttpExchange &exchange) noexcept;
 
     [[nodiscard]] AccessServerMetrics &metrics() noexcept { return metrics_; }
 

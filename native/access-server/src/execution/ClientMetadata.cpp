@@ -461,9 +461,8 @@ ClientMetadata legacy_metadata(const net::SocketAddress &peer, const http::HttpH
 ClientMetadataResolver::ClientMetadataResolver(ClientMetadataResolverOptions options) noexcept :
     options_(std::move(options)) {}
 
-ClientMetadata ClientMetadataResolver::resolve(const http::HttpExchange &exchange,
-                                               bool connection_secure) const noexcept {
-    return resolve(exchange.remote_addr(), exchange.request_headers(), connection_secure);
+ClientMetadata ClientMetadataResolver::resolve(const http::HttpExchange &exchange) const noexcept {
+    return resolve(exchange.remote_addr(), exchange.request_headers(), exchange.is_tls());
 }
 
 ClientMetadata ClientMetadataResolver::resolve(const net::SocketAddress &peer,

@@ -44,8 +44,8 @@ class ClientMetadataResolver;
 class AccessRequestTelemetry final : public common::NonCopyable, public common::NonMovable {
 public:
     AccessRequestTelemetry(http::HttpExchange &exchange, AccessServerMetrics::Worker *metrics,
-                           cat::CatClient *cat_client, const ClientMetadataResolver *client_metadata_resolver = nullptr,
-                           bool connection_secure = false) noexcept;
+                           cat::CatClient *cat_client,
+                           const ClientMetadataResolver *client_metadata_resolver = nullptr) noexcept;
     ~AccessRequestTelemetry() noexcept;
 
     void set_project(std::string_view project, std::string_view effective_host,
