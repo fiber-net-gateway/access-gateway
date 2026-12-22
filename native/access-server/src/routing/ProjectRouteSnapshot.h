@@ -48,10 +48,6 @@ struct CompiledResponseRoute {
     // TEXT and decoded BASE64 contain response bytes. TEMPLATE uses
     // body_template and leaves this string empty.
     std::string body;
-    // Present only for a gzip-enabled static TEXT/BASE64 body. Requests pin
-    // the immutable snapshot and select this variant without recompression.
-    std::optional<std::uint8_t> gzip_level;
-    std::string gzip_body;
     std::optional<CompiledTemplate> body_template;
     std::vector<CompiledResponseHeaderTemplate> response_headers;
 };
@@ -78,9 +74,8 @@ struct CompiledRoute {
     std::shared_ptr<script::Script> script_program;
     std::vector<std::string> path_variable_names;
     std::optional<std::int64_t> max_client_body_size;
-    // Present for every route type that enables response gzip. Static RESPONSE
-    // bodies additionally retain their precompressed representation below;
-    // PROXY, SCRIPT, and TEMPLATE responses use this level at request time.
+    // Present for PROXY and SCRIPT routes that enable response gzip (defaults
+    // to kDefaultGzipLevel when omitted).
     std::optional<std::uint8_t> gzip_level;
     std::vector<Cidr> allow_cidrs;
     std::vector<Cidr> deny_cidrs;

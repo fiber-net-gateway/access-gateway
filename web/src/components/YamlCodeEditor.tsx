@@ -80,8 +80,8 @@ const routeCompletions: readonly Completion[] = [
   {
     label: 'gzip',
     type: 'property',
-    apply: 'gzip: true',
-    detail: 'RESPONSE/PROXY/SCRIPT gzip；true 使用级别 6，也可填写 1-9',
+    apply: 'gzip: false',
+    detail: 'PROXY 响应 gzip；缺省开启（级别 4），可填 true / false 或 1-9',
   },
   {
     label: 'proxy_headers',

@@ -492,10 +492,12 @@ service: report-service/stable
     </tr>
     <tr>
       <td><code>gzip</code></td>
-      <td>RESPONSE/PROXY/SCRIPT</td>
+      <td>PROXY/SCRIPT</td>
       <td>
-        Optional; <code>true</code> uses level 6, <code>1</code>–<code>9</code> selects a level,
-        <code>false</code> disables
+        Optional; enabled by default (level 4), <code>true</code> uses level 4, <code>1</code>–<code
+          >9</code
+        >
+        selects a level, <code>false</code> disables; unsupported on <code>RESPONSE</code>
       </td>
     </tr>
     <tr>
@@ -572,7 +574,6 @@ status: 200
 body:
     type: TEXT
     content: ok
-gzip: true
 response_headers:
     Content-Type: text/plain; charset=utf-8
     Cache-Control: no-store
@@ -649,33 +650,33 @@ Transfer-Encoding, Upgrade
   >
 </h3>
 <p>
-  Omitting <code>gzip</code> or setting it to <code>false</code> disables compression.
-  <code>true</code> uses the default compression level 6; an integer from <code>1</code> through
-  <code>9</code> selects that level. <code>RESPONSE</code>, <code>PROXY</code>, and
-  <code>SCRIPT</code> routes may enable it. Static <code>TEXT</code> and <code>BASE64</code> bodies
-  are precompressed before publication; <code>TEMPLATE</code> bodies and proxy/script responses use
-  the shared request-local streaming writer after their final headers are known. The fixed MIME list
-  is <code>text/html</code>, <code>text/plain</code>, <code>text/css</code>,
-  <code>text/javascript</code>, <code>application/javascript</code>, <code>application/json</code>,
-  <code>application/xml</code>, <code>application/rss+xml</code>, <code>application/wasm</code>, and
-  <code>image/svg+xml</code>.
+  <code>gzip</code> is only supported on <code>PROXY</code> and <code>SCRIPT</code> routes;
+  configuring <code>gzip</code> on a <code>RESPONSE</code> route is rejected by both the Console and
+  native compilers.
 </p>
 <p>
-  When enabled, access-server negotiates <code>gzip</code>, <code>identity</code>, <code>*</code>,
-  and <code>q</code> weights from <code>Accept-Encoding</code>. A request without that header
-  receives identity; explicitly rejecting both available representations returns 406
-  <code>NOT_ACCEPTABLE</code>. A response that is eligible for transformation merges
-  <code>Vary: Accept-Encoding</code>; a selected gzip variant carries
-  <code>Content-Encoding: gzip</code>. Static <code>TEXT</code> and <code>BASE64</code> responses
-  retain a gzip <code>Content-Length</code>, while <code>TEMPLATE</code>, <code>PROXY</code>, and
-  <code>SCRIPT</code> responses use the streaming writer&#39;s automatic/chunked framing. A
-  configured strong ETag is weakened when the representation is transformed. HEAD performs the same
-  coding selection and sends its headers without a body.
+  On <code>PROXY</code> and <code>SCRIPT</code> routes, omitting <code>gzip</code> or setting it to
+  <code>true</code> enables streaming compression at default level 4; an integer from
+  <code>1</code> through <code>9</code> selects that level, and <code>false</code> disables
+  compression. Compression runs through the shared request-local streaming writer once final
+  response headers are known, for responses with a known <code>Content-Length</code> of at least 16
+  KiB (16384 bytes; chunked responses without a <code>Content-Length</code> header still enter
+  streaming compression). The fixed MIME allowlist is <code>text/html</code>,
+  <code>text/plain</code>, <code>text/css</code>, <code>text/javascript</code>,
+  <code>text/xml</code>, <code>application/javascript</code>, <code>application/x-javascript</code>,
+  <code>application/json</code>, <code>application/xml</code>, <code>application/xhtml+xml</code>,
+  <code>application/rss+xml</code>, <code>application/wasm</code>, and <code>image/svg+xml</code>.
 </p>
 <p>
-  Configuration compilation rejects an empty RESPONSE body, a 1xx/204/205/206/304 RESPONSE status,
-  or a simultaneous RESPONSE <code>response_headers.Content-Encoding</code> value. A dynamic
-  response with an unsupported MIME or an existing content encoding is passed through unchanged.
+  When enabled, access-server evaluates <code>gzip</code>, <code>identity</code>, <code>*</code>,
+  and <code>q</code> weights from <code>Accept-Encoding</code>. If the header is absent or the
+  client does not accept <code>gzip</code> (for example, <code>br</code>-only requests),
+  access-server bypasses compression and passes the request/response through without returning 406.
+  Responses eligible for transformation merge <code>Vary: Accept-Encoding</code>; selected gzip
+  responses emit <code>Content-Encoding: gzip</code>, use automatic/chunked framing, and weaken any
+  strong ETag. Responses smaller than 16 KiB, outside the MIME allowlist, already carrying
+  <code>Content-Encoding</code>, or marked <code>Cache-Control: no-transform</code> are passed
+  through unchanged.
 </p>
 <h2 id="8-proxy-routes">
   8. PROXY Routes<a

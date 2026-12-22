@@ -13,7 +13,7 @@ JavaScript，也不是通用边缘函数平台；脚本运行在 Fiber 的 JS-li
 2. 点击 **+ JS**；
 3. 在脚本卡片上方填写外置 `Path pattern`；
 4. 可选填写 `Method`，留空表示所有 HTTP method；
-5. 可选设置 `Gzip 响应`：`true` 使用级别 6，整数 `1`–`9` 指定级别；
+5. 可选设置 `Gzip 响应`：缺省和 `true` 均开启压缩（级别 4），整数 `1`–`9` 指定级别，`false` 关闭；
 6. 在 JavaScript 编辑器中填写脚本正文；
 7. 修复浏览器本地问题后保存为新的不可变配置版本；
 8. 由 server 编译为 wire Route，再交给 Native Validator 使用与 access-server 相同的 codec/compiler
@@ -92,9 +92,11 @@ Path Route；如果需要 condition fallback，使用 YAML Route 的 condition�
 
 ## 4. 响应规则
 
-启用 Gzip 响应后，access-server 根据 `Accept-Encoding` 协商，并用共享的流式 response writer 包装脚本
-响应。只有固定的常见 MIME 白名单（例如 `text/plain`、`application/json`、`application/xml`）会被转换；
-短响应、已有编码的响应和其他 MIME 保持 identity。
+默认（或显式启用）Gzip 响应时，access-server 根据 `Accept-Encoding` 协商，并用共享的流式 response
+writer 包装脚本响应。只有固定的 13 种常见文本/结构化 MIME 白名单（如 `text/plain`、`text/xml`、
+`application/json`、`application/x-javascript`、`application/xml`、`application/xhtml+xml` 等）且
+已知 `Content-Length >= 16 KiB`（或未知长度的流式响应）会被转换；小于 16 KiB、已有编码、不在白名单
+内或客户端不接受 `gzip` 的响应保持原样传输（不返回 406）。
 
 ### 4.1 隐式响应
 

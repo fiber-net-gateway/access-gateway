@@ -44,7 +44,9 @@
 #include <openssl/sha.h>
 
 #include "../src/observability/AccessRuntimeMetrics.h"
+#include "../src/routing/AccessScriptCompiler.h"
 #include "../src/runtime/AccessDnsService.h"
+#include "../src/runtime/AccessScriptRuntime.h"
 #include "support/ZlibReference.h"
 
 namespace fiber::access_server {
@@ -112,12 +114,56 @@ std::string request(std::uint16_t port, std::string_view extra_headers = {}, std
     return response;
 }
 
+std::optional<std::string> decode_chunked_body(std::string_view wire_body) {
+    std::string decoded;
+    while (!wire_body.empty()) {
+        const std::size_t line_end = wire_body.find("\r\n");
+        if (line_end == std::string_view::npos) {
+            return std::nullopt;
+        }
+        std::size_t chunk_size = 0;
+        for (const char ch: wire_body.substr(0, line_end)) {
+            chunk_size *= 16;
+            if (ch >= '0' && ch <= '9') {
+                chunk_size += static_cast<std::size_t>(ch - '0');
+            } else if (ch >= 'a' && ch <= 'f') {
+                chunk_size += static_cast<std::size_t>(ch - 'a' + 10);
+            } else if (ch >= 'A' && ch <= 'F') {
+                chunk_size += static_cast<std::size_t>(ch - 'A' + 10);
+            } else {
+                return std::nullopt;
+            }
+        }
+        wire_body.remove_prefix(line_end + 2);
+        if (chunk_size == 0) {
+            return decoded;
+        }
+        if (wire_body.size() < chunk_size + 2 || wire_body.substr(chunk_size, 2) != "\r\n") {
+            return std::nullopt;
+        }
+        decoded.append(wire_body.data(), chunk_size);
+        wire_body.remove_prefix(chunk_size + 2);
+    }
+    return std::nullopt;
+}
+
 std::optional<std::string> gunzip_response_body(std::string_view response) {
     const std::size_t body_start = response.find("\r\n\r\n");
     if (body_start == std::string_view::npos) {
         return std::nullopt;
     }
+    const std::string_view headers = response.substr(0, body_start);
     response.remove_prefix(body_start + 4);
+
+    std::string chunked_storage;
+    if (headers.find("Transfer-Encoding: chunked") != std::string_view::npos) {
+        auto decoded = decode_chunked_body(response);
+        if (!decoded) {
+            return std::nullopt;
+        }
+        chunked_storage = std::move(*decoded);
+        response = chunked_storage;
+    }
 
     const fiber::test::ZlibReferenceResult result = fiber::test::zlib_reference_gunzip(response);
     if (!result.ok || !result.stream_end) {
@@ -143,7 +189,6 @@ ProjectConfig response_config() {
             .type = BodyType::Text,
             .content = "ok",
     };
-    route.gzip = ResponseGzipConfig{.enabled = true};
     config.routes = std::vector<std::optional<RouteConfig>>{std::move(route)};
     return config;
 }
@@ -337,8 +382,18 @@ TEST(AccessDnsServiceTest, ShutdownDoesNotBlockTheCallingEventLoop) {
 }
 
 TEST(AccessServerTest, ServesPublishedSnapshotAndShutsDownWorkerResources) {
-    RouteConfigStore store;
-    auto published = store.apply("demo", response_config());
+    AccessScriptCompiler script_compiler;
+    AccessScriptRuntime script_runtime;
+    const std::string large_script_body(16 * 1024, 'g');
+    ProjectConfig config = response_config();
+    RouteConfig script_route;
+    script_route.path = "/script-gzip";
+    script_route.type = RouteType::Script;
+    script_route.script = "resp.setHeader('Content-Type', 'text/plain'); resp.send(200, '" + large_script_body + "');";
+    config.routes->push_back(std::move(script_route));
+
+    RouteConfigStore store(script_compiler.adapter());
+    auto published = store.apply("demo", config);
     ASSERT_TRUE(published);
 
     event::EventLoop accept_loop;
@@ -352,6 +407,7 @@ TEST(AccessServerTest, ServesPublishedSnapshotAndShutsDownWorkerResources) {
                                                                    });
     AccessServer server(accept_loop, workers, store, {},
                         AccessServerOptions{
+                                .script_adapter = script_runtime.request_adapter(),
                                 .runtime_metrics = &runtime_metrics,
                                 .activation_evidence = &activation_evidence,
                                 .activation_endpoint =
@@ -423,8 +479,8 @@ TEST(AccessServerTest, ServesPublishedSnapshotAndShutsDownWorkerResources) {
 
     std::string response;
     std::string gzip_response;
-    std::string gzip_head_response;
-    std::string unacceptable_response;
+    std::string identity_script_response;
+    std::string brotli_only_response;
     std::string metrics_response;
     std::string unauthorized_activation_response;
     std::string activation_response;
@@ -437,9 +493,9 @@ TEST(AccessServerTest, ServesPublishedSnapshotAndShutsDownWorkerResources) {
                                "X-Real-Ip: 203.0.113.77\r\n"
                                "X-Forwarded-Proto: https\r\n",
                                "GET", "/?token=integration-secret");
-            gzip_response = request(bound_port, "Accept-Encoding: gzip\r\n");
-            gzip_head_response = request(bound_port, "Accept-Encoding: gzip\r\n", "HEAD");
-            unacceptable_response = request(bound_port, "Accept-Encoding: gzip;q=0, identity;q=0\r\n");
+            gzip_response = request(bound_port, "Accept-Encoding: gzip\r\n", "GET", "/script-gzip");
+            identity_script_response = request(bound_port, {}, "GET", "/script-gzip");
+            brotli_only_response = request(bound_port, "Accept-Encoding: br, *;q=0\r\n", "GET", "/script-gzip");
             metrics_response = request(metrics_port, {}, "GET", "/metrics");
             unauthorized_activation_response = request(metrics_port, {}, "GET", "/v1/activation-evidence?limit=1");
             activation_response = request(metrics_port, "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n",
@@ -469,31 +525,30 @@ TEST(AccessServerTest, ServesPublishedSnapshotAndShutsDownWorkerResources) {
 
     ASSERT_TRUE(startup_ok);
     EXPECT_NE(response.find("HTTP/1.1 200"), std::string::npos);
-    EXPECT_NE(response.find("Vary: Accept-Encoding"), std::string::npos);
     EXPECT_EQ(response.find("Content-Encoding: gzip"), std::string::npos);
     EXPECT_TRUE(response.ends_with("\r\n\r\nok"));
     EXPECT_NE(gzip_response.find("HTTP/1.1 200"), std::string::npos);
     EXPECT_NE(gzip_response.find("Content-Encoding: gzip"), std::string::npos);
-    EXPECT_EQ(gunzip_response_body(gzip_response), "ok");
-    EXPECT_NE(gzip_head_response.find("HTTP/1.1 200"), std::string::npos);
-    EXPECT_NE(gzip_head_response.find("Content-Encoding: gzip"), std::string::npos);
-    EXPECT_TRUE(gzip_head_response.ends_with("\r\n\r\n"));
-    EXPECT_NE(unacceptable_response.find("HTTP/1.1 406"), std::string::npos);
-    EXPECT_NE(unacceptable_response.find("Vary: Accept-Encoding"), std::string::npos);
-    EXPECT_EQ(unacceptable_response.find("Content-Encoding: gzip"), std::string::npos);
+    EXPECT_NE(gzip_response.find("Vary: Accept-Encoding"), std::string::npos);
+    EXPECT_EQ(gunzip_response_body(gzip_response), large_script_body);
+    EXPECT_NE(identity_script_response.find("HTTP/1.1 200"), std::string::npos);
+    EXPECT_NE(identity_script_response.find("Vary: Accept-Encoding"), std::string::npos);
+    EXPECT_EQ(identity_script_response.find("Content-Encoding: gzip"), std::string::npos);
+    EXPECT_TRUE(identity_script_response.ends_with("\r\n\r\n" + large_script_body));
+    EXPECT_NE(brotli_only_response.find("HTTP/1.1 200"), std::string::npos);
+    EXPECT_NE(brotli_only_response.find("Vary: Accept-Encoding"), std::string::npos);
+    EXPECT_EQ(brotli_only_response.find("Content-Encoding: gzip"), std::string::npos);
+    EXPECT_TRUE(brotli_only_response.ends_with("\r\n\r\n" + large_script_body));
     EXPECT_NE(metrics_response.find("HTTP/1.1 200"), std::string::npos);
-    EXPECT_NE(metrics_response.find("access_server_requests_total{result=\"success\"} 3"), std::string::npos);
-    EXPECT_NE(metrics_response.find("access_server_requests_total{result=\"client_error\"} 1"), std::string::npos);
-    EXPECT_NE(metrics_response.find("access_server_requests_by_status_total{status_code=\"200\"} 3"),
-              std::string::npos);
-    EXPECT_NE(metrics_response.find("access_server_requests_by_status_total{status_code=\"406\"} 1"),
+    EXPECT_NE(metrics_response.find("access_server_requests_total{result=\"success\"} 4"), std::string::npos);
+    EXPECT_NE(metrics_response.find("access_server_requests_by_status_total{status_code=\"200\"} 4"),
               std::string::npos);
     EXPECT_NE(metrics_response.find("access_server_request_duration_seconds_count 4"), std::string::npos);
-    EXPECT_NE(metrics_response.find("access_server_response_compression_total{result=\"gzip\"} 2"), std::string::npos);
-    EXPECT_NE(metrics_response.find("access_server_response_compression_total{result=\"identity\"} 1"),
+    EXPECT_NE(metrics_response.find("access_server_response_compression_total{result=\"gzip\"} 1"), std::string::npos);
+    EXPECT_NE(metrics_response.find("access_server_response_compression_total{result=\"identity\"} 2"),
               std::string::npos);
     EXPECT_NE(metrics_response.find("access_server_response_compression_total{"
-                                    "result=\"not_acceptable\"} 1"),
+                                    "result=\"not_acceptable\"} 0"),
               std::string::npos);
     EXPECT_NE(metrics_response.find("access_server_config_updates_total{resource="
                                     "\"project_route\",result=\"success\","

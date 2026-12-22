@@ -29,7 +29,6 @@ access_server_add_component(access_server_config
     "${CMAKE_CURRENT_LIST_DIR}/src/routing/EdgeFunctionLibrary.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/routing/EdgeFunctionsSnapshot.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/routing/GrayMatchCompiler.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/src/routing/GzipEncoder.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/routing/HostMatcher.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/routing/ProjectConfigCompiler.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/routing/ProjectRouteSnapshot.cpp"

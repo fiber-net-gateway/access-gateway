@@ -618,38 +618,17 @@ TEST(ProjectRouteSnapshotTest, CompilesResponseBodyAndHeaders) {
     EXPECT_EQ(snapshot.routes()[0].response->response_headers.size(), 1U);
 }
 
-TEST(ProjectRouteSnapshotTest, PrecompressesEnabledStaticResponseBodies) {
-    RouteConfig route = response_route("/compressed");
-    route.body = RouteBodyConfig{
-            .type = BodyType::Text,
-            .content = "compressible response response response response",
-    };
-    route.gzip = ResponseGzipConfig{.enabled = true, .level = 1};
-
-    auto result = compile_project_config("demo", project_with_routes({std::move(route)}));
-    const ProjectRouteSnapshot &snapshot = require_snapshot(result);
-    ASSERT_TRUE(snapshot.routes()[0].response);
-    const auto &response = *snapshot.routes()[0].response;
-    ASSERT_TRUE(response.gzip_level);
-    EXPECT_EQ(*response.gzip_level, 1);
-    ASSERT_GE(response.gzip_body.size(), 10U);
-    EXPECT_EQ(static_cast<unsigned char>(response.gzip_body[0]), 0x1fU);
-    EXPECT_EQ(static_cast<unsigned char>(response.gzip_body[1]), 0x8bU);
-    EXPECT_EQ(response.body, "compressible response response response response");
-
-    RouteConfig disabled = response_route("/identity");
-    disabled.body = RouteBodyConfig{.type = BodyType::Text, .content = "identity"};
-    disabled.gzip = ResponseGzipConfig{.enabled = false};
-    auto disabled_result = compile_project_config("demo", project_with_routes({std::move(disabled)}));
-    const ProjectRouteSnapshot &disabled_snapshot = require_snapshot(disabled_result);
-    ASSERT_TRUE(disabled_snapshot.routes()[0].response);
-    EXPECT_FALSE(disabled_snapshot.routes()[0].response->gzip_level);
-    EXPECT_TRUE(disabled_snapshot.routes()[0].response->gzip_body.empty());
-}
-
-TEST(ProjectRouteSnapshotTest, SupportsDynamicGzipAndRejectsUnsupportedResponseCombinations) {
+TEST(ProjectRouteSnapshotTest, DefaultsGzipOnProxyAndScriptRoutesAndRejectsGzipOnResponseRoutes) {
     {
-        RouteConfig route = proxy_route("/proxy");
+        RouteConfig route = proxy_route("/proxy-default");
+        auto result = compile_project_config("demo", project_with_routes({std::move(route)}));
+        const ProjectRouteSnapshot &snapshot = require_snapshot(result);
+        ASSERT_TRUE(snapshot.routes()[0].proxy);
+        ASSERT_TRUE(snapshot.routes()[0].gzip_level);
+        EXPECT_EQ(*snapshot.routes()[0].gzip_level, 4);
+    }
+    {
+        RouteConfig route = proxy_route("/proxy-disabled");
         route.gzip = ResponseGzipConfig{.enabled = false};
         auto result = compile_project_config("demo", project_with_routes({std::move(route)}));
         const ProjectRouteSnapshot &snapshot = require_snapshot(result);
@@ -657,42 +636,56 @@ TEST(ProjectRouteSnapshotTest, SupportsDynamicGzipAndRejectsUnsupportedResponseC
         EXPECT_FALSE(snapshot.routes()[0].gzip_level);
     }
     {
+        RouteConfig route = proxy_route("/proxy-level");
+        route.gzip = ResponseGzipConfig{.enabled = true, .level = 9};
+        auto result = compile_project_config("demo", project_with_routes({std::move(route)}));
+        const ProjectRouteSnapshot &snapshot = require_snapshot(result);
+        ASSERT_TRUE(snapshot.routes()[0].proxy);
+        ASSERT_TRUE(snapshot.routes()[0].gzip_level);
+        EXPECT_EQ(*snapshot.routes()[0].gzip_level, 9);
+    }
+    {
+        fiber::access_server::AccessScriptCompiler scripts;
+        RouteConfig route;
+        route.path = "/script-default";
+        route.type = RouteType::Script;
+        route.script = "return {ok: true};";
+        auto result = compile_project_config("demo", project_with_routes({std::move(route)}), scripts.adapter());
+        const ProjectRouteSnapshot &snapshot = require_snapshot(result);
+        ASSERT_TRUE(snapshot.routes()[0].gzip_level);
+        EXPECT_EQ(*snapshot.routes()[0].gzip_level, 4);
+    }
+    {
+        fiber::access_server::AccessScriptCompiler scripts;
+        RouteConfig route;
+        route.path = "/script-disabled";
+        route.type = RouteType::Script;
+        route.script = "return {ok: true};";
+        route.gzip = ResponseGzipConfig{.enabled = false};
+        auto result = compile_project_config("demo", project_with_routes({std::move(route)}), scripts.adapter());
+        const ProjectRouteSnapshot &snapshot = require_snapshot(result);
+        EXPECT_FALSE(snapshot.routes()[0].gzip_level);
+    }
+    for (const ResponseGzipConfig gzip_config:
+         {ResponseGzipConfig{.enabled = true}, ResponseGzipConfig{.enabled = false},
+          ResponseGzipConfig{.enabled = true, .level = 1}}) {
+        RouteConfig route = response_route("/response-gzip");
+        route.body = RouteBodyConfig{.type = BodyType::Text, .content = "ok"};
+        route.gzip = gzip_config;
+        auto result = compile_project_config("demo", project_with_routes({std::move(route)}));
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error().code, fiber::access_server::AccessConfigErrorCode::InvalidCombination);
+        EXPECT_EQ(result.error().field, "routes[0].gzip");
+    }
+    {
         ScriptCompilerCapture capture;
-        RouteConfig route = response_route("/template");
+        RouteConfig route = response_route("/template-gzip");
         route.body = RouteBodyConfig{.type = BodyType::Template, .content = "${$req.method}"};
         route.gzip = ResponseGzipConfig{.enabled = true};
         auto result =
                 compile_project_config("demo", project_with_routes({std::move(route)}), compiler_adapter(capture));
-        const ProjectRouteSnapshot &snapshot = require_snapshot(result);
-        ASSERT_TRUE(snapshot.routes()[0].response);
-        ASSERT_TRUE(snapshot.routes()[0].gzip_level);
-        EXPECT_EQ(*snapshot.routes()[0].gzip_level, 6);
-        EXPECT_FALSE(snapshot.routes()[0].response->gzip_level);
-        EXPECT_TRUE(snapshot.routes()[0].response->body_template);
-    }
-    {
-        RouteConfig route = response_route("/encoded");
-        route.body = RouteBodyConfig{.type = BodyType::Text, .content = "body"};
-        route.gzip = ResponseGzipConfig{.enabled = true};
-        route.response_headers.push_back(StringConfigEntry{.name = "content-encoding", .value = "br"});
-        auto result = compile_project_config("demo", project_with_routes({std::move(route)}));
         ASSERT_FALSE(result);
-        EXPECT_EQ(result.error().field, "routes[0].gzip");
-    }
-    for (const std::int32_t status: {204, 205, 206, 304}) {
-        SCOPED_TRACE(status);
-        RouteConfig route = response_route("/status", status);
-        route.body = RouteBodyConfig{.type = BodyType::Text, .content = "body"};
-        route.gzip = ResponseGzipConfig{.enabled = true};
-        auto result = compile_project_config("demo", project_with_routes({std::move(route)}));
-        ASSERT_FALSE(result);
-        EXPECT_EQ(result.error().field, "routes[0].gzip");
-    }
-    {
-        RouteConfig route = response_route("/empty");
-        route.gzip = ResponseGzipConfig{.enabled = true};
-        auto result = compile_project_config("demo", project_with_routes({std::move(route)}));
-        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error().code, fiber::access_server::AccessConfigErrorCode::InvalidCombination);
         EXPECT_EQ(result.error().field, "routes[0].gzip");
     }
 }

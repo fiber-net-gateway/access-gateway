@@ -35,7 +35,6 @@ status: 200
 body:
   type: TEXT
   content: ok
-gzip: true
 response_headers:
   Content-Type: text/plain; charset=utf-8
 `
@@ -431,7 +430,7 @@ function validateUpstreamTls(
   }
 }
 
-function validateResponseGzip(
+function validateRouteGzip(
   route: RouteItemModel,
   lineCounter: LineCounter,
   document: ReturnType<typeof parseDocument>,
@@ -458,83 +457,14 @@ function validateResponseGzip(
     )
     return
   }
-  if (gzip === false) return
 
-  // PROXY and SCRIPT responses are decorated after their final response
-  // headers are available. RESPONSE routes retain compile-time body checks.
-  if (value.type !== 'RESPONSE') return
-
-  const body = value.body
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+  if (value.type === 'RESPONSE') {
     issues.push(
       sourceIssue(
         route.id,
         lineCounter,
-        'ROUTE_GZIP_BODY_CONFLICT',
-        '启用 gzip 时必须配置非空的 TEXT、BASE64 或 TEMPLATE response body',
-        'gzip',
-        offset,
-      ),
-    )
-  } else {
-    const bodyValue = body as Readonly<Record<string, unknown>>
-    if (
-      (bodyValue.type !== 'TEXT' && bodyValue.type !== 'BASE64' && bodyValue.type !== 'TEMPLATE') ||
-      typeof bodyValue.content !== 'string' ||
-      ((bodyValue.type === 'TEXT' || bodyValue.type === 'BASE64') && bodyValue.content.length === 0)
-    ) {
-      issues.push(
-        sourceIssue(
-          route.id,
-          lineCounter,
-          'ROUTE_GZIP_BODY_CONFLICT',
-          '启用 gzip 时必须配置非空的 TEXT、BASE64 或 TEMPLATE response body',
-          'gzip',
-          offset,
-        ),
-      )
-    }
-  }
-
-  const status =
-    typeof value.status === 'number'
-      ? value.status
-      : typeof value.status === 'string' && /^[+-]?\d+$/u.test(value.status)
-        ? Number(value.status)
-        : null
-  if (
-    status !== null &&
-    ((status >= 100 && status < 200) ||
-      status === 204 ||
-      status === 205 ||
-      status === 206 ||
-      status === 304)
-  ) {
-    issues.push(
-      sourceIssue(
-        route.id,
-        lineCounter,
-        'ROUTE_GZIP_STATUS_CONFLICT',
-        'gzip 不支持 1xx、204、205、206 或 304 response',
-        'gzip',
-        offset,
-      ),
-    )
-  }
-
-  const responseHeaders = value.response_headers
-  if (
-    typeof responseHeaders === 'object' &&
-    responseHeaders !== null &&
-    !Array.isArray(responseHeaders) &&
-    Object.keys(responseHeaders).some((name) => name.toLowerCase() === 'content-encoding')
-  ) {
-    issues.push(
-      sourceIssue(
-        route.id,
-        lineCounter,
-        'ROUTE_GZIP_CONTENT_ENCODING_CONFLICT',
-        '启用 gzip 时不能同时配置 response_headers.Content-Encoding',
+        'ROUTE_GZIP_ROUTE_TYPE_CONFLICT',
+        'gzip 只能用于 PROXY 和 SCRIPT Route',
         'gzip',
         offset,
       ),
@@ -776,7 +706,7 @@ function analyzeRouteSourceUncached(route: RouteItemModel): RouteSourceAnalysis 
     )
   }
   validateRouteFieldShapes(route, lineCounter, document, routeValue, issues)
-  validateResponseGzip(route, lineCounter, document, routeValue, issues)
+  validateRouteGzip(route, lineCounter, document, routeValue, issues)
   return {
     path: typeof routeValue.path === 'string' ? routeValue.path : null,
     method: typeof routeValue.method === 'string' ? routeValue.method : null,

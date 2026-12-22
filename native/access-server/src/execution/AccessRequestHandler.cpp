@@ -39,13 +39,7 @@ struct RequestEvaluationContext {
 };
 
 bool uses_dynamic_response_compression(const CompiledRoute &route) noexcept {
-    if (!route.gzip_level) {
-        return false;
-    }
-    if (route.type == RouteType::Proxy || route.type == RouteType::Script) {
-        return true;
-    }
-    return route.response && route.response->body_kind == ResponseBodyKind::Template;
+    return route.gzip_level.has_value() && (route.type == RouteType::Proxy || route.type == RouteType::Script);
 }
 
 Result<void> evaluate_template(void *context, const script::Script &program, std::string_view expression,
@@ -403,13 +397,6 @@ async::Task<Result<void>> AccessRequestHandler::handle_impl(http::HttpExchange &
 
     if (uses_dynamic_response_compression(route)) {
         const ResponseContentCoding coding = select_response_content_coding(exchange.request_headers());
-        if (coding == ResponseContentCoding::NotAcceptable) {
-            if (!telemetry.response_headers().set("Vary", "Accept-Encoding")) {
-                co_return std::unexpected(Err::from_error(common::IoErr::NoMem));
-            }
-            telemetry.record_response_compression_not_acceptable();
-            co_return std::unexpected(Err::from_exception(Exception::not_acceptable()));
-        }
         auto compression =
                 telemetry.enable_response_compression(*route.gzip_level, coding == ResponseContentCoding::Gzip);
         if (!compression) {

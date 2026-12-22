@@ -502,8 +502,9 @@ export function ProjectRoutesPage() {
                               )
                             }
                           >
-                            <option value="">关闭（缺省）</option>
-                            <option value="true">开启（级别 6）</option>
+                            <option value="">开启（缺省，级别 4）</option>
+                            <option value="true">开启（级别 4）</option>
+                            <option value="false">关闭</option>
                             <option value="1">级别 1</option>
                             <option value="2">级别 2</option>
                             <option value="3">级别 3</option>

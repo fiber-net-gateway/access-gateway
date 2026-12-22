@@ -283,7 +283,7 @@ bad routing 特殊入口返回 400、`BAD_REQUEST`、`error find router`。
 | `rewrite` | upstream path 模板 |
 | `status` | primitive int，缺失为 0 |
 | `body` | RESPONSE body |
-| `gzip` | 仓库扩展；RESPONSE/PROXY/SCRIPT 均可用，`true` 使用级别 6，整数 1–9 指定级别，`false` 关闭 |
+| `gzip` | 仓库扩展；仅用于 PROXY/SCRIPT，缺省和 `true` 均开启（级别 4），整数 1–9 指定级别，`false` 关闭；RESPONSE 拒绝配置 `gzip` |
 | `timeout` | PROXY 默认 60000 ms；配置值必须不少于 5 ms |
 | `max_client_body_size` | 当前 route 的 client body limit |
 | `max_proxy_body_size` | 非零时应用，并 clamp 到不小于 0 |
@@ -461,22 +461,22 @@ C++ compiled plan 保留该分段/提交语义，并在候选配置发布前将�
 按 Java 规则执行 ASCII 大小写折叠和 `-/_` 归一化，可读取运行时
 `HI-TRACE-CLUSTER`。
 
-`gzip` 是本仓库的 wire 扩展，不属于 Java 基线。字段缺失或为 `false` 时关闭；`true`
-使用 zlib 级别 6，整数 1–9 指定级别。RESPONSE、PROXY、SCRIPT 均可启用：静态
-TEXT/BASE64 在候选快照发布前生成不可变 gzip 表示，TEMPLATE/PROXY/SCRIPT 在请求阶段通过
-共享 response-writer 流式压缩。动态 response writer 使用固定 MIME 白名单：`text/html`、`text/plain`、
-`text/css`、`text/javascript`、`application/javascript`、`application/json`、`application/xml`、
-`application/rss+xml`、`application/wasm`、`image/svg+xml`；静态 RESPONSE 保留现有预压缩兼容行为。
-RESPONSE 的空 body、1xx/204/205/206/304、显式
-Content-Encoding 仍拒绝配置。其他动态响应保持 identity。旧 Java 节点会忽略未知字段并继续返回
-identity，因此混合版本实例的激活状态必须按实例观察，不能从 rnacos 写入成功推断。
+`gzip` 是本仓库的 wire 扩展，不属于 Java 基线（用于替代现网 Java 前置 Nginx 的响应压缩）。
+`gzip` 仅允许用于 PROXY 和 SCRIPT Route，RESPONSE Route 上配置 `gzip` 会在编译阶段直接拒绝。
+对 PROXY/SCRIPT Route，字段缺失或为 `true` 时默认启用（zlib 级别 4），整数 1–9 指定级别，显式
+`false` 关闭。压缩在请求阶段通过共享 response-writer 流式执行，要求已知 `Content-Length` 不少于
+16 KiB（16384 字节；未知长度的分块响应直接进入流式压缩）；动态 response writer 使用固定 13 种
+MIME 白名单：`text/html`、`text/plain`、`text/css`、`text/javascript`、`text/xml`、
+`application/javascript`、`application/x-javascript`、`application/json`、`application/xml`、
+`application/xhtml+xml`、`application/rss+xml`、`application/wasm`、`image/svg+xml`。旧 Java
+节点会忽略未知字段并继续返回原响应，因此混合版本实例的激活状态必须按实例观察，不能从 rnacos
+写入成功推断。
 
-请求按 `Accept-Encoding` 的 gzip/identity/wildcard 与 qvalue 协商；header 缺失时保守选择
-identity，两者都不可接受时返回 406 `NOT_ACCEPTABLE`。启用 gzip 的 Route 在候选响应满足
+请求按 `Accept-Encoding` 的 gzip/identity/wildcard 与 qvalue 协商；header 缺失或客户端不接受
+`gzip`（例如仅接受 `br`）时保持 bypass 透传而不返回 406。启用 gzip 的 Route 在候选响应满足
 固定 MIME、状态和大小条件时合并 `Vary: Accept-Encoding`；gzip 表示增加
-`Content-Encoding: gzip`，动态响应改用 Auto/chunked（HTTP/2/3 使用对应流 framing），静态
-响应保留所选表示的 Content-Length，强 ETag 降为弱 ETag。请求阶段的动态响应通过共享 writer
-执行 deflate，并遵守 flush/backpressure；静态响应仍不在请求阶段压缩。
+`Content-Encoding: gzip`，动态响应改用 Auto/chunked（HTTP/2/3 使用对应流 framing），强 ETag
+降为弱 ETag。请求阶段的动态响应通过共享 writer 执行 deflate，并遵守 flush/backpressure。
 
 Java 的 `discardReqBody()` 只触发忽略后续请求 body；本仓库现有
 `HttpExchange::discard_body()` 会异步读完 body 后再继续 RESPONSE 执行。两者最终
@@ -740,8 +740,9 @@ listener。订阅暂态失败采用封顶指数退避，非法首值被记录为
   `access.log.<UTC时间戳>.<序号>.log`（与 Java 归档命名不同，无时间保留），按数量保留 300 个
   归档；access 行与诊断日志共用 DropNewest 队列，满时丢弃计数、不阻塞请求；
 - Prometheus 在独立 listener 输出固定 `result` 标签的请求总数、inflight 和 duration；
-  gzip-enabled RESPONSE 另输出 `access_server_response_compression_total`，其有界 `result`
-  仅为 `gzip`、`identity` 或 `not_acceptable`。配置更新、readiness 和 route snapshot 规模/age
+  gzip-enabled PROXY/SCRIPT 另输出 `access_server_response_compression_total`，其有界 `result`
+  仅为 `gzip`、`identity` 或 `not_acceptable`（PROXY/SCRIPT 缺省以级别 4 开启，已知长度阈值
+  16 KiB，客户端不接受 `gzip` 时 bypass 透传而不返回 406；`RESPONSE` 不支持配置 `gzip`）。配置更新、readiness 和 route snapshot 规模/age
   也只输出预注册的 `resource`、`result`、`reason`、`state` 聚合；完整 schema 见
   [`bounded-metrics.md`](bounded-metrics.md)。access log 的 gw/ctx/ultimate 三个 cluster 列与
   CAT data 同时记录选择结果。
