@@ -126,6 +126,11 @@ public:
     [[nodiscard]] std::string_view negotiated_alpn() const noexcept override { return {}; }
     [[nodiscard]] const fiber::net::SocketAddress &remote_addr() const noexcept override { return remote_addr_; }
     [[nodiscard]] bool is_tls() const noexcept override { return secure_; }
+    [[nodiscard]] const fiber::net::SocketAddress &local_addr() const noexcept override {
+        static const fiber::net::SocketAddress kPlain{fiber::net::IpAddress::v4({203, 0, 113, 10}), 80};
+        static const fiber::net::SocketAddress kSecure{fiber::net::IpAddress::v4({203, 0, 113, 10}), 8443};
+        return secure_ ? kSecure : kPlain;
+    }
     [[nodiscard]] std::optional<fiber::tls::TlsInfoView> tls_info() const noexcept override {
         if (!secure_) {
             return std::nullopt;
@@ -133,6 +138,8 @@ public:
         return fiber::tls::TlsInfoView{
                 .version = fiber::tls::TlsProtocolVersion::Tls13,
                 .cipher = fiber::tls::TlsCipherSuiteId::TlsAes128GcmSha256,
+                .sni = "api.example.com",
+                .alpn = "http/1.1",
         };
     }
     [[nodiscard]] fiber::event::EventLoop &loop() const noexcept override { return loop_; }
@@ -1345,17 +1352,34 @@ TEST(AccessRequestHandlerTest, DirectTlsListenerIsHttpsWithoutForwardingHeaders)
 
 // $conn.scheme and $conn.tls describe the connection that served the request. HTTP/1.x has no
 // :scheme pseudo-header, so a rule that reads only :scheme reported an empty scheme and
-// tls=false for every HTTP/1.x request, TLS listener included.
+// tls=false for every HTTP/1.x request, TLS listener included. The rest of $conn and $tls read
+// the same connection info and resolve in templates, conditions, and script routes alike.
 TEST(AccessRequestHandlerTest, DerivesConnectionSchemeAndTlsFromTheServingTransport) {
     AccessScriptRuntime scripts;
-    RouteConfig describe =
-            response_route("/describe", "scheme=${$conn.scheme};tls=${$conn.tls};version=[${$tls.version}]");
+    RouteConfig describe = response_route(
+            "/describe",
+            "scheme=${$conn.scheme};tls=${$conn.tls};port=${$conn.local_port};addr=${$conn.local_addr};"
+            "transport=[${$conn.transport}];version=[${$tls.version}];cipher=[${$tls.cipher}];sni=[${$tls.sni}]");
     RouteConfig secure_route = response_route("/gated", "secure");
     secure_route.condition = "$conn.tls";
     RouteConfig plain_route = response_route("/gated", "plain");
+    RouteConfig tls13_route = response_route("/tls13", "tls13");
+    tls13_route.condition = "$tls.version == 'TLSv1.3'";
+    RouteConfig details = script_route("/details", R"(
+resp.sendJson(200, {
+    scheme: $conn.scheme,
+    tls: $conn.tls,
+    transport: $conn.transport,
+    requests: $conn.requests,
+    streamId: $conn.stream_id,
+    tlsVersion: $tls.version
+});
+return;
+)");
 
     RouteConfigStore store(scripts.compiler_adapter());
-    publish(store, project({}, {std::move(describe), std::move(secure_route), std::move(plain_route)}));
+    publish(store, project({}, {std::move(describe), std::move(secure_route), std::move(plain_route),
+                                std::move(tls13_route), std::move(details)}));
 
     const auto body_for = [&](bool connection_secure, std::string_view path) {
         std::string request = "GET ";
@@ -1365,10 +1389,32 @@ TEST(AccessRequestHandlerTest, DerivesConnectionSchemeAndTlsFromTheServingTransp
                                          ClientMetadataResolverOptions{}, connection_secure));
     };
 
-    EXPECT_EQ(body_for(false, "/describe"), "scheme=http;tls=false;version=[]");
-    EXPECT_EQ(body_for(true, "/describe"), "scheme=https;tls=true;version=[TLSv1.3]");
+    EXPECT_EQ(body_for(false, "/describe"),
+              "scheme=http;tls=false;port=80;addr=203.0.113.10;transport=[tcp];version=[];cipher=[];sni=[]");
+    EXPECT_EQ(body_for(true, "/describe"),
+              "scheme=https;tls=true;port=8443;addr=203.0.113.10;transport=[tls];version=[TLSv1.3];"
+              "cipher=[TLS_AES_128_GCM_SHA256];sni=[api.example.com]");
     EXPECT_EQ(body_for(false, "/gated"), "plain");
     EXPECT_EQ(body_for(true, "/gated"), "secure");
+    // A false condition leaves the request unmatched (the gateway's 404 body).
+    EXPECT_NE(body_for(false, "/tls13").find("URL_NOT_MATCHED"), std::string_view::npos);
+    EXPECT_EQ(body_for(true, "/tls13"), "tls13");
+
+    const std::string plain_details(body_for(false, "/details"));
+    const std::string secure_details(body_for(true, "/details"));
+    EXPECT_NE(plain_details.find("\"scheme\":\"http\""), std::string::npos);
+    EXPECT_NE(plain_details.find("\"tls\":false"), std::string::npos);
+    EXPECT_NE(plain_details.find("\"transport\":\"tcp\""), std::string::npos);
+    EXPECT_NE(plain_details.find("\"tlsVersion\":null"), std::string::npos);
+    EXPECT_NE(secure_details.find("\"scheme\":\"https\""), std::string::npos);
+    EXPECT_NE(secure_details.find("\"tls\":true"), std::string::npos);
+    EXPECT_NE(secure_details.find("\"transport\":\"tls\""), std::string::npos);
+    EXPECT_NE(secure_details.find("\"tlsVersion\":\"TLSv1.3\""), std::string::npos);
+    // One request on a fresh HTTP/1.1 connection: first request of the connection, no stream id.
+    for (const std::string &details_body: {plain_details, secure_details}) {
+        EXPECT_NE(details_body.find("\"requests\":1,"), std::string::npos);
+        EXPECT_NE(details_body.find("\"streamId\":0"), std::string::npos);
+    }
 }
 
 TEST(AccessRequestHandlerTest, DiscardsRouteHeadersOnLivePreparationErrors) {

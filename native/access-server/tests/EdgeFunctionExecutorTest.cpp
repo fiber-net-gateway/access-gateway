@@ -24,6 +24,7 @@
 #include <fiber/http/HttpExchange.h>
 #include <fiber/net/TcpListener.h>
 #include <fiber/net/TcpStream.h>
+#include <fiber/tls/TlsInfo.h>
 #include <sys/socket.h>
 #include "HttpTransportStub.h"
 #include "config/AccessConfig.h"
@@ -64,9 +65,11 @@ using fiber::access_server::RouteType;
 
 class RecordingTransport final : public fiber::test::HttpTransportStub {
 public:
+    // secure=true answers the TLS queries Http1Connection copies into the exchange's
+    // connection info, which models a TLS listener without a handshake.
     RecordingTransport(fiber::event::EventLoop &loop, std::string input, std::string &output,
-                       fiber::net::SocketAddress remote_addr = {}) :
-        loop_(loop), input_(std::move(input)), output_(output), remote_addr_(std::move(remote_addr)) {}
+                       fiber::net::SocketAddress remote_addr = {}, bool secure = false) :
+        loop_(loop), input_(std::move(input)), output_(output), remote_addr_(std::move(remote_addr)), secure_(secure) {}
 
     fiber::async::Task<fiber::common::IoResult<void>> shutdown(std::chrono::milliseconds) override {
         co_return fiber::common::IoResult<void>{};
@@ -117,6 +120,16 @@ public:
     [[nodiscard]] int fd() const noexcept override { return -1; }
     [[nodiscard]] std::string_view negotiated_alpn() const noexcept override { return {}; }
     [[nodiscard]] const fiber::net::SocketAddress &remote_addr() const noexcept override { return remote_addr_; }
+    [[nodiscard]] bool is_tls() const noexcept override { return secure_; }
+    [[nodiscard]] std::optional<fiber::tls::TlsInfoView> tls_info() const noexcept override {
+        if (!secure_) {
+            return std::nullopt;
+        }
+        return fiber::tls::TlsInfoView{
+                .version = fiber::tls::TlsProtocolVersion::Tls13,
+                .cipher = fiber::tls::TlsCipherSuiteId::TlsAes128GcmSha256,
+        };
+    }
     [[nodiscard]] fiber::event::EventLoop &loop() const noexcept override { return loop_; }
 
 private:
@@ -126,6 +139,7 @@ private:
     fiber::net::SocketAddress remote_addr_{};
     std::size_t input_offset_ = 0;
     bool closed_ = false;
+    bool secure_ = false;
 };
 
 fiber::async::DetachedTask run_request_on_loop(fiber::event::EventLoop *loop, const RouteConfigStore *store,
@@ -133,8 +147,10 @@ fiber::async::DetachedTask run_request_on_loop(fiber::event::EventLoop *loop, co
                                                fiber::net::SocketAddress remote_addr = {},
                                                AccessRequestHandlerOptions handler_options = {},
                                                fiber::access_server::AccessProxyAdapter proxy_adapter = {},
-                                               fiber::access_server::AccessRequestScriptAdapter script_adapter = {}) {
-    auto transport = std::make_unique<RecordingTransport>(*loop, std::move(request), *output, std::move(remote_addr));
+                                               fiber::access_server::AccessRequestScriptAdapter script_adapter = {},
+                                               bool connection_secure = false) {
+    auto transport = std::make_unique<RecordingTransport>(*loop, std::move(request), *output, std::move(remote_addr),
+                                                          connection_secure);
     fiber::access_server::AccessRequestHandler access_handler(store->snapshot_provider(), script_adapter,
                                                               handler_options, proxy_adapter);
     ClientMetadataResolver client_metadata_resolver(ClientMetadataResolverOptions{
@@ -154,7 +170,8 @@ fiber::async::DetachedTask run_request_on_loop(fiber::event::EventLoop *loop, co
 std::string run_request(const RouteConfigStore &store, std::string request, fiber::net::SocketAddress remote_addr = {},
                         AccessRequestHandlerOptions handler_options = {},
                         fiber::access_server::AccessProxyAdapter proxy_adapter = {},
-                        fiber::access_server::AccessRequestScriptAdapter script_adapter = {}) {
+                        fiber::access_server::AccessRequestScriptAdapter script_adapter = {},
+                        bool connection_secure = false) {
     fiber::event::EventLoopGroup group(1);
     group.start();
 
@@ -163,7 +180,7 @@ std::string run_request(const RouteConfigStore &store, std::string request, fibe
     auto completed = done.get_future();
     fiber::async::spawn(group.at(0), [&]() {
         return run_request_on_loop(&group.at(0), &store, std::move(request), &output, &done, std::move(remote_addr),
-                                   handler_options, proxy_adapter, script_adapter);
+                                   handler_options, proxy_adapter, script_adapter, connection_secure);
     });
 
     EXPECT_EQ(completed.wait_for(2s), std::future_status::ready);
@@ -600,6 +617,38 @@ return true;)",
     const std::string allowed_response = run_request(store, allowed);
     EXPECT_NE(allowed_response.find(" 200 "), std::string::npos) << allowed_response;
     EXPECT_NE(response_body(allowed_response).find("route-body"), std::string::npos) << allowed_response;
+}
+
+// $conn and $tls read the exchange's connection info in an edge function exactly as in a
+// route: transport security decides scheme/tls, and the $tls fields are null in plaintext.
+TEST(EdgeFunctionExecutor, FunctionReadsConnectionAndTlsConstants) {
+    RouteConfigStore store;
+    publish_response_route(store);
+    EdgeFunctionLibrary library;
+    EdgeFunctionsState state;
+    add_function(state, library, "describe",
+                 R"(resp.sendJson(200, {
+    scheme: $conn.scheme,
+    tls: $conn.tls,
+    requests: $conn.requests,
+    tlsVersion: $tls.version
+});
+return;)",
+                 {mounted_everywhere(0)});
+    store.set_edge_functions(std::make_shared<EdgeFunctionsState>(std::move(state)));
+
+    const std::string plain = run_request(store, request(), {}, {}, {}, {}, false);
+    EXPECT_NE(plain.find(" 200 "), std::string::npos) << plain;
+    EXPECT_NE(plain.find("\"scheme\":\"http\""), std::string::npos) << plain;
+    EXPECT_NE(plain.find("\"tls\":false"), std::string::npos) << plain;
+    EXPECT_NE(plain.find("\"requests\":1,"), std::string::npos) << plain;
+    EXPECT_NE(plain.find("\"tlsVersion\":null"), std::string::npos) << plain;
+
+    const std::string secure = run_request(store, request(), {}, {}, {}, {}, true);
+    EXPECT_NE(secure.find(" 200 "), std::string::npos) << secure;
+    EXPECT_NE(secure.find("\"scheme\":\"https\""), std::string::npos) << secure;
+    EXPECT_NE(secure.find("\"tls\":true"), std::string::npos) << secure;
+    EXPECT_NE(secure.find("\"tlsVersion\":\"TLSv1.3\""), std::string::npos) << secure;
 }
 
 // ---- lazy async $req.body end-to-end ----
