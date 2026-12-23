@@ -2378,9 +2378,24 @@ declare const $req: {
 declare const $conn: {
     remote_addr: string | null;
     remote_port: number;
+    local_addr: string | null;
+    local_port: number;
+    id: number;
+    requests: number;
+    stream_id: number;
+    transport: &quot;tcp&quot; | &quot;tls&quot; | &quot;quic&quot; | null;
     http_version: &quot;HTTP/0.9&quot; | &quot;HTTP/1.0&quot; | &quot;HTTP/1.1&quot; | &quot;HTTP/2&quot; | &quot;HTTP/3&quot;;
     scheme: string;
     tls: boolean;
+};
+
+declare const $tls: {
+    version: string | null;
+    cipher: string | null;
+    sni: string | null;
+    alpn: string | null;
+    session_resumed: boolean | null;
+    early_data: boolean | null;
 };
 </code></pre>
 <p>解析规则：</p>
@@ -2390,13 +2405,41 @@ declare const $conn: {
     null；
   </li>
   <li>
-    <code>$req</code> 只允许 <code>uri/method/path/query/host</code>，<code>$conn</code>
-    只允许上面五个字段，未知字段是配置错误；
+    <code>$req</code> 只允许 <code>uri/method/path/query/host</code>，<code>$conn</code> 和
+    <code>$tls</code> 只允许上面声明的字段，未知字段是配置错误；
   </li>
   <li>
     <code>$req.host</code> 是规范化后的请求 Host（ASCII 转小写、去端口、去一个末尾
     <code>.</code>，保留 IP-literal 方括号）， 语义同 nginx <code>$host</code>；请求没有
     <code>Host</code> 或其值不合法时是空字符串，不是 null；该常量 native-only；
+  </li>
+  <li>
+    <code>$conn.scheme</code> 和 <code>$conn.tls</code> 描述在网关上服务这个请求的那条连接：TLS
+    监听器上 <code>tls</code> 为 true； <code>scheme</code> 在 HTTP/2、HTTP/3 上取请求的
+    <code>:scheme</code>，HTTP/1.x 没有这个伪头，按服务它的监听器取 <code>https</code> 或
+    <code>http</code>。两者都不读 <code>X-Forwarded-Proto</code>：在终结 TLS
+    的代理后面，明文监听器报的是 <code>http</code> 和 <code>tls=false</code>；
+  </li>
+  <li>
+    <code>$conn.requests</code> 是该请求在所在连接上的序号（从 1 开始），<code>$conn.id</code>
+    是进程内的连接 id，<code>$conn.stream_id</code> 是 HTTP/2 或 HTTP/3 的 stream id，HTTP/1.x 上为
+    0。<code>$tls.version</code> 和 <code>$tls.cipher</code> 采用 nginx
+    <code>$ssl_protocol</code> 和 <code>$ssl_cipher</code> 的写法；
+  </li>
+  <li>
+    明文监听器上 <code>$tls</code> 的每个字段都是
+    null；<code>$conn.local_addr</code>、<code>$conn.remote_addr</code>、<code
+      >$conn.transport</code
+    >
+    在取不到值时是 null。模板把 null 渲染成空字符串；
+  </li>
+  <li>
+    <code>$conn.local_addr</code
+    >、<code>$conn.local_port</code>、<code>$conn.id</code>、<code>$conn.requests</code>、<code>$conn.stream_id</code>、
+    <code>$conn.transport</code> 以及 <code>$tls</code> 的每个字段和 <code>$req.host</code> 一样是
+    native-only 常量，要求 validator 和网关都 基于 Fiber <code>f332acfa</code> 或更新的版本构建。旧
+    validator 对模板和 condition 报 <code>constant not found</code>， 对 JavaScript Route
+    报脚本编译失败；
   </li>
   <li>
     <code>$query.key</code> 和 <code>$context.key</code> 可为任意合法 script identifier，不存在返回
@@ -2423,7 +2466,9 @@ declare const $conn: {
     traceCluster: $context.hi_trace_cluster,
     method: $req.method,
     remoteAddress: $conn.remote_addr,
-    tls: $conn.tls
+    localAddress: $conn.local_addr,
+    tls: $conn.tls,
+    tlsVersion: $tls.version
 };
 </code></pre>
 <h2 id="17-出站-http-能力">

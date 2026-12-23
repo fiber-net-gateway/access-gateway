@@ -521,7 +521,9 @@ $context.<context-name>
 
 $req.uri        $req.method      $req.path       $req.query
 $req.host
-$conn.remote_addr  $conn.remote_port  $conn.http_version  $conn.scheme  $conn.tls
+$conn.remote_addr  $conn.remote_port  $conn.local_addr  $conn.local_port  $conn.http_version
+$conn.id  $conn.requests  $conn.stream_id  $conn.transport  $conn.scheme  $conn.tls
+$tls.version  $tls.cipher  $tls.sni  $tls.alpn  $tls.session_resumed  $tls.early_data
 ```
 
 `$header`, `$cookie`, and `$context` fold ASCII case and normalize `-` with `_`. For example,
@@ -537,6 +539,14 @@ number in 0–65535, or it contains characters outside a reg-name / IP-literal, 
 string, the header is not written, and the upstream `Host` falls back to the target authority.
 `$req.host` is native-only; environments whose configuration is compiled or validated by the Java engine
 cannot use it.
+
+`$conn.scheme` and `$conn.tls` describe the connection that served the request at the gateway: `tls` is true
+on a TLS listener, and `scheme` is the request's `:scheme` on HTTP/2 and HTTP/3 or `https` or `http` by the
+listener on HTTP/1.x. They do not read `X-Forwarded-Proto`. `$tls.*` carries the negotiated TLS details and is
+empty in templates on plaintext listeners. `$conn.local_addr`, `$conn.local_port`, `$conn.id`,
+`$conn.requests`, `$conn.stream_id`, `$conn.transport`, and `$tls.*` are native-only like `$req.host` and need
+a validator and a gateway built on Fiber `f332acfa` or later. See the script language and API reference for
+every field.
 
 Conditions and templates expose the synchronous standard library and synchronous request metadata only.
 `resp.*` is unavailable, and async body functions are rejected. See the script language and API reference

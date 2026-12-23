@@ -1472,9 +1472,24 @@ declare const $req: {
 declare const $conn: {
     remote_addr: string | null;
     remote_port: number;
+    local_addr: string | null;
+    local_port: number;
+    id: number;
+    requests: number;
+    stream_id: number;
+    transport: "tcp" | "tls" | "quic" | null;
     http_version: "HTTP/0.9" | "HTTP/1.0" | "HTTP/1.1" | "HTTP/2" | "HTTP/3";
     scheme: string;
     tls: boolean;
+};
+
+declare const $tls: {
+    version: string | null;
+    cipher: string | null;
+    sni: string | null;
+    alpn: string | null;
+    session_resumed: boolean | null;
+    early_data: boolean | null;
 };
 ```
 
@@ -1482,10 +1497,24 @@ Resolution rules:
 
 - `$path.name` must name a current Path capture or configuration compilation fails; an unbound runtime value
   is null;
-- `$req` allows only `uri/method/path/query/host`, and `$conn` only the five fields above. Unknown fields fail;
+- `$req` allows only `uri/method/path/query/host`, and `$conn` and `$tls` only the fields declared above.
+  Unknown fields fail;
 - `$req.host` is the normalized request Host (ASCII lower case, no port, one trailing `.` removed, IP-literal
   brackets kept) with nginx `$host` semantics. It is an empty string, not null, when the request has no
   `Host` or the value is invalid. The constant is native-only;
+- `$conn.scheme` and `$conn.tls` describe the connection that served the request at the gateway. `tls` is
+  true on a TLS listener, and `scheme` is the request's `:scheme` on HTTP/2 and HTTP/3 or, for HTTP/1.x
+  which has none, `https` or `http` by the serving listener. They do not read `X-Forwarded-Proto`: behind a
+  proxy that terminates TLS, a plaintext listener reports `http` and `tls=false`;
+- `$conn.requests` is the 1-based number of the request on its connection, `$conn.id` a process-wide
+  connection id, and `$conn.stream_id` the HTTP/2 or HTTP/3 stream id, 0 on HTTP/1.x. `$tls.version` and
+  `$tls.cipher` use the nginx `$ssl_protocol` and `$ssl_cipher` spellings;
+- every `$tls` field is null on a plaintext listener; `$conn.local_addr`, `$conn.remote_addr`, and
+  `$conn.transport` are null when the value is unknown. A template renders null as an empty string;
+- `$conn.local_addr`, `$conn.local_port`, `$conn.id`, `$conn.requests`, `$conn.stream_id`,
+  `$conn.transport`, and every `$tls` field are native-only like `$req.host`, and need a validator and a
+  gateway built on Fiber `f332acfa` or later. An older validator reports `constant not found` for a template
+  or condition and a script compile failure for a JavaScript Route;
 - `$query.key` and `$context.key` accept any valid script identifier and return null when absent;
 - `$header/$cookie/$context` names are ASCII case-insensitive with `-` and `_` normalized;
 - a key after `.` must be an identifier; use `req.get*` for special names;
@@ -1501,7 +1530,9 @@ return {
     traceCluster: $context.hi_trace_cluster,
     method: $req.method,
     remoteAddress: $conn.remote_addr,
-    tls: $conn.tls
+    localAddress: $conn.local_addr,
+    tls: $conn.tls,
+    tlsVersion: $tls.version
 };
 ```
 

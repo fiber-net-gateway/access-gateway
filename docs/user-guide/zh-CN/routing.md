@@ -492,7 +492,9 @@ $context.<context-name>
 
 $req.uri        $req.method      $req.path       $req.query
 $req.host
-$conn.remote_addr  $conn.remote_port  $conn.http_version  $conn.scheme  $conn.tls
+$conn.remote_addr  $conn.remote_port  $conn.local_addr  $conn.local_port  $conn.http_version
+$conn.id  $conn.requests  $conn.stream_id  $conn.transport  $conn.scheme  $conn.tls
+$tls.version  $tls.cipher  $tls.sni  $tls.alpn  $tls.session_resumed  $tls.early_data
 ```
 
 `$header`、`$cookie` 和 `$context` 名称会执行 ASCII 小写折叠，并把 `-` 与 `_` 归一化。例如
@@ -505,6 +507,13 @@ $conn.remote_addr  $conn.remote_port  $conn.http_version  $conn.scheme  $conn.tl
 带端口或含大写字母时可能被归到别的环境。请求没有 `Host`，或其端口不是 0–65535 的十进制数字，或含有
 reg-name / IP-literal 之外的字符时，`$req.host` 是空字符串，该 header 不写，upstream `Host` 回落为
 目标 authority。`$req.host` 是 native-only 常量，由 Java 引擎编译或校验配置的环境不能使用。
+
+`$conn.scheme` 和 `$conn.tls` 描述在网关上服务这个请求的那条连接：TLS 监听器上 `tls` 为 true；
+`scheme` 在 HTTP/2、HTTP/3 上取请求的 `:scheme`，HTTP/1.x 上按监听器取 `https` 或 `http`。两者都不读
+`X-Forwarded-Proto`。`$tls.*` 是协商出的 TLS 信息，明文监听器上在模板里是空字符串。
+`$conn.local_addr`、`$conn.local_port`、`$conn.id`、`$conn.requests`、`$conn.stream_id`、`$conn.transport`
+和 `$tls.*` 与 `$req.host` 一样是 native-only 常量，要求 validator 和网关都基于 Fiber `f332acfa` 或更新的
+版本构建。各字段含义见“脚本语法、标准库与 HTTP API 参考”。
 
 condition/template 只开放同步标准库和同步 request metadata 函数；`resp.*` 不可用，读取 body 的异步
 `req.*` 会被编译器拒绝。完整语法和函数列表见“脚本语法、标准库与 HTTP API 参考”。

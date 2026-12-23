@@ -334,7 +334,7 @@ Native Validator 的错误应包含稳定 code、Route field path 和有界编�
 - 标准库：array、strings、binary、hash、math、rand、JSON、Object、URL；
 - `req.*` request metadata/body；
 - `resp.*` header/cookie/response；
-- `$path`、`$query`、`$header`、`$cookie`、`$context`、`$req`、`$conn`；
+- `$path`、`$query`、`$header`、`$cookie`、`$context`、`$req`、`$conn`、`$tls`；
 - 同步和由宿主注册的异步函数；异步调用不写 `await`；
 - 配置期编译、请求期执行不可变程序。
 

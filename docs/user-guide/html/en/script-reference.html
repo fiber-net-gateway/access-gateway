@@ -2528,9 +2528,24 @@ declare const $req: {
 declare const $conn: {
     remote_addr: string | null;
     remote_port: number;
+    local_addr: string | null;
+    local_port: number;
+    id: number;
+    requests: number;
+    stream_id: number;
+    transport: &quot;tcp&quot; | &quot;tls&quot; | &quot;quic&quot; | null;
     http_version: &quot;HTTP/0.9&quot; | &quot;HTTP/1.0&quot; | &quot;HTTP/1.1&quot; | &quot;HTTP/2&quot; | &quot;HTTP/3&quot;;
     scheme: string;
     tls: boolean;
+};
+
+declare const $tls: {
+    version: string | null;
+    cipher: string | null;
+    sni: string | null;
+    alpn: string | null;
+    session_resumed: boolean | null;
+    early_data: boolean | null;
 };
 </code></pre>
 <p>Resolution rules:</p>
@@ -2541,13 +2556,40 @@ declare const $conn: {
   </li>
   <li>
     <code>$req</code> allows only <code>uri/method/path/query/host</code>, and
-    <code>$conn</code> only the five fields above. Unknown fields fail;
+    <code>$conn</code> and <code>$tls</code> only the fields declared above. Unknown fields fail;
   </li>
   <li>
     <code>$req.host</code> is the normalized request Host (ASCII lower case, no port, one trailing
     <code>.</code> removed, IP-literal brackets kept) with nginx <code>$host</code> semantics. It is
     an empty string, not null, when the request has no <code>Host</code> or the value is invalid.
     The constant is native-only;
+  </li>
+  <li>
+    <code>$conn.scheme</code> and <code>$conn.tls</code> describe the connection that served the
+    request at the gateway. <code>tls</code> is true on a TLS listener, and <code>scheme</code> is
+    the request&#39;s <code>:scheme</code> on HTTP/2 and HTTP/3 or, for HTTP/1.x which has none,
+    <code>https</code> or <code>http</code> by the serving listener. They do not read
+    <code>X-Forwarded-Proto</code>: behind a proxy that terminates TLS, a plaintext listener reports
+    <code>http</code> and <code>tls=false</code>;
+  </li>
+  <li>
+    <code>$conn.requests</code> is the 1-based number of the request on its connection,
+    <code>$conn.id</code> a process-wide connection id, and <code>$conn.stream_id</code> the HTTP/2
+    or HTTP/3 stream id, 0 on HTTP/1.x. <code>$tls.version</code> and <code>$tls.cipher</code> use
+    the nginx <code>$ssl_protocol</code> and <code>$ssl_cipher</code> spellings;
+  </li>
+  <li>
+    every <code>$tls</code> field is null on a plaintext listener; <code>$conn.local_addr</code>,
+    <code>$conn.remote_addr</code>, and <code>$conn.transport</code> are null when the value is
+    unknown. A template renders null as an empty string;
+  </li>
+  <li>
+    <code>$conn.local_addr</code>, <code>$conn.local_port</code>, <code>$conn.id</code>,
+    <code>$conn.requests</code>, <code>$conn.stream_id</code>, <code>$conn.transport</code>, and
+    every <code>$tls</code> field are native-only like <code>$req.host</code>, and need a validator
+    and a gateway built on Fiber <code>f332acfa</code> or later. An older validator reports
+    <code>constant not found</code> for a template or condition and a script compile failure for a
+    JavaScript Route;
   </li>
   <li>
     <code>$query.key</code> and <code>$context.key</code> accept any valid script identifier and
@@ -2573,7 +2615,9 @@ declare const $conn: {
     traceCluster: $context.hi_trace_cluster,
     method: $req.method,
     remoteAddress: $conn.remote_addr,
-    tls: $conn.tls
+    localAddress: $conn.local_addr,
+    tls: $conn.tls,
+    tlsVersion: $tls.version
 };
 </code></pre>
 <h2 id="17-outbound-http-capability">

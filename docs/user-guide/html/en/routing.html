@@ -975,7 +975,9 @@ $context.&lt;context-name&gt;
 
 $req.uri        $req.method      $req.path       $req.query
 $req.host
-$conn.remote_addr  $conn.remote_port  $conn.http_version  $conn.scheme  $conn.tls
+$conn.remote_addr  $conn.remote_port  $conn.local_addr  $conn.local_port  $conn.http_version
+$conn.id  $conn.requests  $conn.stream_id  $conn.transport  $conn.scheme  $conn.tls
+$tls.version  $tls.cipher  $tls.sni  $tls.alpn  $tls.session_resumed  $tls.early_data
 </code></pre>
 <p>
   <code>$header</code>, <code>$cookie</code>, and <code>$context</code> fold ASCII case and
@@ -996,6 +998,18 @@ $conn.remote_addr  $conn.remote_port  $conn.http_version  $conn.scheme  $conn.tl
   <code>$req.host</code> is an empty string, the header is not written, and the upstream
   <code>Host</code> falls back to the target authority. <code>$req.host</code> is native-only;
   environments whose configuration is compiled or validated by the Java engine cannot use it.
+</p>
+<p>
+  <code>$conn.scheme</code> and <code>$conn.tls</code> describe the connection that served the
+  request at the gateway: <code>tls</code> is true on a TLS listener, and <code>scheme</code> is the
+  request&#39;s <code>:scheme</code> on HTTP/2 and HTTP/3 or <code>https</code> or
+  <code>http</code> by the listener on HTTP/1.x. They do not read <code>X-Forwarded-Proto</code>.
+  <code>$tls.*</code> carries the negotiated TLS details and is empty in templates on plaintext
+  listeners. <code>$conn.local_addr</code>, <code>$conn.local_port</code>, <code>$conn.id</code>,
+  <code>$conn.requests</code>, <code>$conn.stream_id</code>, <code>$conn.transport</code>, and
+  <code>$tls.*</code> are native-only like <code>$req.host</code> and need a validator and a gateway
+  built on Fiber <code>f332acfa</code> or later. See the script language and API reference for every
+  field.
 </p>
 <p>
   Conditions and templates expose the synchronous standard library and synchronous request metadata

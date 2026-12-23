@@ -333,7 +333,7 @@ Available:
 - array, strings, binary, hash, math, rand, JSON, Object, and URL standard libraries;
 - request metadata/body through `req.*`;
 - headers, cookies, and responses through `resp.*`;
-- `$path`, `$query`, `$header`, `$cookie`, `$context`, `$req`, and `$conn`;
+- `$path`, `$query`, `$header`, `$cookie`, `$context`, `$req`, `$conn`, and `$tls`;
 - registered synchronous and asynchronous host functions, without `await` syntax;
 - configuration-time compilation and request-time execution of immutable programs.
 

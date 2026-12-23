@@ -1434,18 +1434,45 @@ declare const $req: {
 declare const $conn: {
     remote_addr: string | null;
     remote_port: number;
+    local_addr: string | null;
+    local_port: number;
+    id: number;
+    requests: number;
+    stream_id: number;
+    transport: "tcp" | "tls" | "quic" | null;
     http_version: "HTTP/0.9" | "HTTP/1.0" | "HTTP/1.1" | "HTTP/2" | "HTTP/3";
     scheme: string;
     tls: boolean;
+};
+
+declare const $tls: {
+    version: string | null;
+    cipher: string | null;
+    sni: string | null;
+    alpn: string | null;
+    session_resumed: boolean | null;
+    early_data: boolean | null;
 };
 ```
 
 解析规则：
 
 - `$path.name` 必须是当前 Path 的 capture name，否则配置编译失败；运行时未绑定返回 null；
-- `$req` 只允许 `uri/method/path/query/host`，`$conn` 只允许上面五个字段，未知字段是配置错误；
+- `$req` 只允许 `uri/method/path/query/host`，`$conn` 和 `$tls` 只允许上面声明的字段，未知字段是配置错误；
 - `$req.host` 是规范化后的请求 Host（ASCII 转小写、去端口、去一个末尾 `.`，保留 IP-literal 方括号），
   语义同 nginx `$host`；请求没有 `Host` 或其值不合法时是空字符串，不是 null；该常量 native-only；
+- `$conn.scheme` 和 `$conn.tls` 描述在网关上服务这个请求的那条连接：TLS 监听器上 `tls` 为 true；
+  `scheme` 在 HTTP/2、HTTP/3 上取请求的 `:scheme`，HTTP/1.x 没有这个伪头，按服务它的监听器取 `https` 或
+  `http`。两者都不读 `X-Forwarded-Proto`：在终结 TLS 的代理后面，明文监听器报的是 `http` 和 `tls=false`；
+- `$conn.requests` 是该请求在所在连接上的序号（从 1 开始），`$conn.id` 是进程内的连接 id，`$conn.stream_id`
+  是 HTTP/2 或 HTTP/3 的 stream id，HTTP/1.x 上为 0。`$tls.version` 和 `$tls.cipher` 采用 nginx
+  `$ssl_protocol` 和 `$ssl_cipher` 的写法；
+- 明文监听器上 `$tls` 的每个字段都是 null；`$conn.local_addr`、`$conn.remote_addr`、`$conn.transport`
+  在取不到值时是 null。模板把 null 渲染成空字符串；
+- `$conn.local_addr`、`$conn.local_port`、`$conn.id`、`$conn.requests`、`$conn.stream_id`、
+  `$conn.transport` 以及 `$tls` 的每个字段和 `$req.host` 一样是 native-only 常量，要求 validator 和网关都
+  基于 Fiber `f332acfa` 或更新的版本构建。旧 validator 对模板和 condition 报 `constant not found`，
+  对 JavaScript Route 报脚本编译失败；
 - `$query.key` 和 `$context.key` 可为任意合法 script identifier，不存在返回 null；
 - `$header/$cookie/$context` 名称 ASCII case-insensitive，`-` 与 `_` 归一化；
 - dot 后必须是合法 identifier；特殊 key 使用 `req.getQuery/getCookie/getHeader`；
@@ -1463,7 +1490,9 @@ return {
     traceCluster: $context.hi_trace_cluster,
     method: $req.method,
     remoteAddress: $conn.remote_addr,
-    tls: $conn.tls
+    localAddress: $conn.local_addr,
+    tls: $conn.tls,
+    tlsVersion: $tls.version
 };
 ```
 

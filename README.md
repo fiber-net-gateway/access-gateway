@@ -185,7 +185,7 @@ certificate can serve several Projects and vice versa.
 ### Route matching
 
 Routes match on path structure first, then on an optional method and compiled `condition`
-expression reading `$path`, `$query`, `$header`, `$cookie`, `$context`, `$req`, and `$conn`:
+expression reading `$path`, `$query`, `$header`, `$cookie`, `$context`, `$req`, `$conn`, and `$tls`:
 
 | Path form      | Example         | Captures                       |
 | -------------- | --------------- | ------------------------------ |

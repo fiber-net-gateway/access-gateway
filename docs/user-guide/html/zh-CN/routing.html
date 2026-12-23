@@ -942,7 +942,9 @@ $context.&lt;context-name&gt;
 
 $req.uri        $req.method      $req.path       $req.query
 $req.host
-$conn.remote_addr  $conn.remote_port  $conn.http_version  $conn.scheme  $conn.tls
+$conn.remote_addr  $conn.remote_port  $conn.local_addr  $conn.local_port  $conn.http_version
+$conn.id  $conn.requests  $conn.stream_id  $conn.transport  $conn.scheme  $conn.tls
+$tls.version  $tls.cipher  $tls.sni  $tls.alpn  $tls.session_resumed  $tls.early_data
 </code></pre>
 <p>
   <code>$header</code>、<code>$cookie</code> 和 <code>$context</code> 名称会执行 ASCII
@@ -962,6 +964,20 @@ $conn.remote_addr  $conn.remote_port  $conn.http_version  $conn.scheme  $conn.tl
   的十进制数字，或含有 reg-name / IP-literal 之外的字符时，<code>$req.host</code> 是空字符串，该
   header 不写，upstream <code>Host</code> 回落为 目标 authority。<code>$req.host</code> 是
   native-only 常量，由 Java 引擎编译或校验配置的环境不能使用。
+</p>
+<p>
+  <code>$conn.scheme</code> 和 <code>$conn.tls</code> 描述在网关上服务这个请求的那条连接：TLS
+  监听器上 <code>tls</code> 为 true； <code>scheme</code> 在 HTTP/2、HTTP/3 上取请求的
+  <code>:scheme</code>，HTTP/1.x 上按监听器取 <code>https</code> 或 <code>http</code>。两者都不读
+  <code>X-Forwarded-Proto</code>。<code>$tls.*</code> 是协商出的 TLS
+  信息，明文监听器上在模板里是空字符串。
+  <code>$conn.local_addr</code
+  >、<code>$conn.local_port</code>、<code>$conn.id</code>、<code>$conn.requests</code>、<code>$conn.stream_id</code>、<code
+    >$conn.transport</code
+  >
+  和 <code>$tls.*</code> 与 <code>$req.host</code> 一样是 native-only 常量，要求 validator
+  和网关都基于 Fiber <code>f332acfa</code> 或更新的 版本构建。各字段含义见“脚本语法、标准库与 HTTP
+  API 参考”。
 </p>
 <p>
   condition/template 只开放同步标准库和同步 request metadata 函数；<code>resp.*</code> 不可用，读取
