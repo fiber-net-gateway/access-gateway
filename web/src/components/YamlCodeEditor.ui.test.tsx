@@ -114,6 +114,38 @@ test('completes access-server functions and fixed request properties', () => {
     'host',
   ])
 
+  const connState = EditorState.create({ doc: '$conn.', extensions: [javascript()] })
+  const connResult = completeAccessScript(
+    new CompletionContext(connState, connState.doc.length, false),
+  )
+  expect(connResult?.options.map(({ label }) => label)).toEqual([
+    'remote_addr',
+    'remote_port',
+    'local_addr',
+    'local_port',
+    'id',
+    'requests',
+    'stream_id',
+    'transport',
+    'http_version',
+    'scheme',
+    'tls',
+  ])
+
+  const tlsState = EditorState.create({ doc: '$tls.rev', extensions: [javascript()] })
+  const tlsResult = completeAccessScript(
+    new CompletionContext(tlsState, tlsState.doc.length, false),
+  )
+  expect(tlsResult?.from).toBe('$tls.'.length)
+  expect(tlsResult?.options.map(({ label }) => label)).toEqual([
+    'version',
+    'cipher',
+    'sni',
+    'alpn',
+    'session_resumed',
+    'early_data',
+  ])
+
   const directiveState = EditorState.create({
     doc: 'directive google = http "https://www.google.com";\ngoogle.re',
     extensions: [javascript()],
@@ -139,6 +171,8 @@ test('offers standard-library namespaces but not completions inside strings', ()
       expect.objectContaining({ label: 'strings', type: 'namespace' }),
       expect.objectContaining({ label: 'length', type: 'function' }),
       expect.objectContaining({ label: '$path', type: 'constant' }),
+      expect.objectContaining({ label: '$conn', type: 'constant' }),
+      expect.objectContaining({ label: '$tls', type: 'constant' }),
     ]),
   )
   const rootLabels = rootResult?.options.map(({ label }) => label)

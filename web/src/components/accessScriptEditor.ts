@@ -95,7 +95,20 @@ const scriptFunctions = {
 
 const constantProperties = {
   $req: ['uri', 'method', 'path', 'query', 'host'],
-  $conn: ['remote_addr', 'remote_port', 'http_version', 'scheme', 'tls'],
+  $conn: [
+    'remote_addr',
+    'remote_port',
+    'local_addr',
+    'local_port',
+    'id',
+    'requests',
+    'stream_id',
+    'transport',
+    'http_version',
+    'scheme',
+    'tls',
+  ],
+  $tls: ['version', 'cipher', 'sni', 'alpn', 'session_resumed', 'early_data'],
 } as const
 
 const directiveFunctions = [
@@ -121,11 +134,13 @@ const globalCompletions: readonly Completion[] = [
     type: label === 'req' || label === 'resp' ? 'variable' : 'namespace',
     detail: label === 'req' ? '请求 API' : label === 'resp' ? '响应 API' : '脚本标准库',
   })),
-  ...['$path', '$query', '$header', '$cookie', '$context', '$req', '$conn'].map((label) => ({
-    label,
-    type: 'constant',
-    detail: '请求期常量',
-  })),
+  ...['$path', '$query', '$header', '$cookie', '$context', '$req', '$conn', '$tls'].map(
+    (label) => ({
+      label,
+      type: 'constant',
+      detail: '请求期常量',
+    }),
+  ),
 ]
 
 function functionCompletions(functions: readonly ScriptFunction[]): Completion[] {
