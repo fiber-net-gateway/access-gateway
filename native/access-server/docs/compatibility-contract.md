@@ -742,6 +742,10 @@ listener。订阅暂态失败采用封顶指数退避，非法首值被记录为
   （非独立线程），输出到 `ACCESS_SERVER_ACCESS_LOG_DIR` 下的 `access.log`，100 MB 轮转为
   `access.log.<UTC时间戳>.<序号>.log`（与 Java 归档命名不同，无时间保留），按数量保留 300 个
   归档；access 行与诊断日志共用 DropNewest 队列，满时丢弃计数、不阻塞请求；
+- JSON 访问日志不属于 Java 契约：由 `ACCESS_SERVER_JSON_ACCESS_LOG_ENABLED` 显式开启（默认
+  关闭），在 Java 兼容 access log 之外另写 `access-json.log`——每个请求一行，键同 nginx
+  `log_format`，外加 `hi_trace_id`、`trace_parent`（取值分别同上面两列），不改变 `access.log`
+  的内容和行数；键表、估算字段和与 nginx 的差异见 [`json-access-log.md`](json-access-log.md)；
 - Prometheus 在独立 listener 输出固定 `result` 标签的请求总数、inflight 和 duration；
   gzip-enabled PROXY/SCRIPT 另输出 `access_server_response_compression_total`，其有界 `result`
   仅为 `gzip`、`identity` 或 `not_acceptable`（PROXY/SCRIPT 缺省以级别 4 开启，已知长度阈值

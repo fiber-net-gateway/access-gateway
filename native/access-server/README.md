@@ -321,6 +321,20 @@ Response 直出路由同样不输出（与 Java ServiceExchange 一致）。trac
 （无时间保留）。access 行与诊断日志共用一条 DropNewest 队列（64 MiB 字节预算），满时丢弃
 新到的行并计数，绝不阻塞请求 worker。
 
+#### JSON 访问日志（可选）
+
+`ACCESS_SERVER_JSON_ACCESS_LOG_ENABLED=true` 时，同一目录下另写 `access-json.log`：按 nginx
+`log_format` 的 46 个键名和顺序，**每个请求一行** JSON，末尾再加 `hi_trace_id`、`trace_parent`
+两个键（取值同 Java access log 的 hiTraceId、traceparent 两列）。所有值都是字符串，没有数据
+的写 `""`；输出保证是合法 JSON。Java access log 不受影响，非代理路由（RESPONSE、SCRIPT）和
+错误响应也各有一行。默认关闭，依赖 `ACCESS_SERVER_ACCESS_LOG_DIR`，轮转参数与 `access.log`
+相同。
+
+注意：`http_cookie`、`http_authorization` 按请求头**原文**记录，会话和凭据会明文落盘；开启前
+确认日志目录和采集链路按凭据级别保护。`request_length` 的请求头部分是估算值；`send_client_size`
+只含响应体，与 `send_client_body_size` 相同。完整的键表、与 nginx 的差异和限制见
+[`docs/json-access-log.md`](docs/json-access-log.md)。
+
 ### 机房内形态：`idc-access-server`
 
 CMake 目标 `fiber_app_idc_access_server`（产物 `native/build/apps/idc-access-server`）复用同一套 runtime、
@@ -403,6 +417,7 @@ access-serverctl status --socket /run/access-server/boss.sock
 - `tests/`：access-server 聚焦测试和 Java golden fixtures；
 - `docs/migration-plan.md`：范围边界、C++ 模块划分、工作包和阶段门槛；
 - `docs/compatibility-contract.md`：配置字段、热更新和 HTTP 请求执行的 Java 契约；
+- `docs/json-access-log.md`：可选 JSON 访问日志的开关、键与取值、和 nginx 的差异；
 - `docs/config-resource-limits.md`：Project List、route、gray 的版本化资源上限和失败保旧语义；
 - `docs/config-compilation.md`：route/TLS 在 nacos owner loop 的内联编译、每通知终态语义、
   owner-loop 发布和有序关闭契约；
