@@ -22,8 +22,26 @@ namespace {
 // the pinned Info level keeps any future diagnostic-level change from
 // silencing the ledger.
 DEFINE_LOGGER(LOG_ACCESS_LOG, kAccessLogLoggerName);
+DEFINE_LOGGER(LOG_ACCESS_JSON, kAccessJsonLogLoggerName);
 
 std::atomic<AccessLogChannel *> g_access_log_channel{nullptr};
+
+// Test seam; see set_access_json_log_sink.
+std::atomic<AccessJsonLogSink> g_json_log_sink{nullptr};
+std::atomic<void *> g_json_log_sink_context{nullptr};
+
+// Raw append without escaping: the pre-encoded record must reach the
+// MessageOnly appender byte-identical. The handle resolves to the compiled
+// logger after initialization and falls back to bootstrap stderr around it.
+void submit_line(const log::Logger &logger, std::string &line) noexcept {
+    if (!line.empty() && line.back() == '\n') {
+        line.pop_back();
+    }
+    if (line.empty()) {
+        return;
+    }
+    (void) log::log_complete_message(logger, log::LogLevel::Info, __FILE__, __LINE__, __func__, line);
+}
 
 } // namespace
 
@@ -76,27 +94,32 @@ std::string resolve_local_server_ip() noexcept {
     return has_selection ? selected : std::string("127.0.0.1");
 }
 
-AccessLogChannel::AccessLogChannel(std::string gateway_name) :
+AccessLogChannel::AccessLogChannel(std::string gateway_name, bool json_access_log) :
     gateway_name_(std::move(gateway_name)), server_ip_(resolve_local_server_ip()),
-    utc_offset_minutes_(local_utc_offset_minutes()) {}
+    utc_offset_minutes_(local_utc_offset_minutes()), json_enabled_(json_access_log) {}
 
-void AccessLogChannel::submit(std::string line) noexcept {
-    if (!line.empty() && line.back() == '\n') {
-        line.pop_back();
-    }
-    if (line.empty()) {
+void AccessLogChannel::submit(std::string line) noexcept { submit_line(LOG_ACCESS_LOG.get(), line); }
+
+void AccessLogChannel::submit_json(std::string line) noexcept {
+    if (!json_enabled_) {
         return;
     }
-    // Raw append without escaping: the tab-separated columns must reach the
-    // MessageOnly appender byte-identical. The handle resolves to the compiled
-    // logger after initialization and falls back to bootstrap stderr around it.
-    (void) log::log_complete_message(LOG_ACCESS_LOG.get(), log::LogLevel::Info, __FILE__, __LINE__, __func__, line);
+    if (const AccessJsonLogSink sink = g_json_log_sink.load(std::memory_order_acquire); sink != nullptr) {
+        sink(g_json_log_sink_context.load(std::memory_order_acquire), line);
+        return;
+    }
+    submit_line(LOG_ACCESS_JSON.get(), line);
 }
 
-void install_access_log_channel(std::string gateway_name) noexcept {
+void set_access_json_log_sink(AccessJsonLogSink sink, void *context) noexcept {
+    g_json_log_sink_context.store(context, std::memory_order_release);
+    g_json_log_sink.store(sink, std::memory_order_release);
+}
+
+void install_access_log_channel(std::string gateway_name, bool json_access_log) noexcept {
     FIBER_ASSERT(g_access_log_channel.load(std::memory_order_acquire) == nullptr);
     try {
-        auto channel = std::make_unique<AccessLogChannel>(std::move(gateway_name));
+        auto channel = std::make_unique<AccessLogChannel>(std::move(gateway_name), json_access_log);
         g_access_log_channel.store(channel.release(), std::memory_order_release);
     } catch (...) {
         std::fprintf(stderr, "access-server failed to start the access log channel\n");

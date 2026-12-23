@@ -39,12 +39,13 @@ const ClientMetadataResolver &default_client_metadata_resolver() noexcept {
 
 AccessRequestTelemetry::AccessRequestTelemetry(http::HttpExchange &exchange, AccessServerMetrics::Worker *metrics,
                                                cat::CatClient *cat_client,
-                                               const ClientMetadataResolver *client_metadata_resolver) noexcept :
+                                               const ClientMetadataResolver *client_metadata_resolver,
+                                               const AccessJsonLogInbound *json_inbound) noexcept :
     execution_(exchange), response_writer_(http::make_http_response_writer(exchange)),
     client_metadata_((client_metadata_resolver ? *client_metadata_resolver : default_client_metadata_resolver())
                              .resolve(exchange)),
     trace_(exchange.pool()), trace_services_(trace_),
-    observability_(exchange, metrics, cat_client, client_metadata_, trace_) {
+    observability_(exchange, metrics, cat_client, client_metadata_, trace_, json_inbound) {
     // Trace constants ($context / $header.traceparent) resolve through the
     // services pointer, so it is installed before any script can run.
     execution_.script_context().set_services(&trace_services_);
@@ -75,6 +76,9 @@ AccessRequestTelemetry::~AccessRequestTelemetry() noexcept {
             }
         }
     }
+    // Facts the JSON access line reads at the end; no-ops while that log is off.
+    observability_.note_request_body_bytes(execution_.prefetched_body().exchange_read_bytes());
+    observability_.note_trace_ids(trace_.trace_message_id(), trace_.trace_parent());
     observability_.finish(execution_.exchange());
 }
 

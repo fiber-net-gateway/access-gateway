@@ -22,7 +22,11 @@
 #include <fiber/http/HttpHeaderHash.h>
 #include <fiber/tls/TlsInfo.h>
 #include "HttpTransportStub.h"
+#include "JsonAccessLogSupport.h"
 #include "execution/AccessRequestHandler.h"
+#include "execution/NetworkEntryHeaders.h"
+#include "observability/AccessJsonLog.h"
+#include "observability/AccessLogChannel.h"
 #include "observability/AccessRequestTelemetry.h"
 #include "routing/AccessScriptCompiler.h"
 #include "runtime/AccessScriptRuntime.h"
@@ -73,8 +77,10 @@ class RecordingTransport final : public fiber::test::HttpTransportStub {
 public:
     // secure=true answers the two transport queries Http1Connection copies into the
     // exchange's connection info, which models a TLS listener without a handshake.
-    RecordingTransport(fiber::event::EventLoop &loop, std::string input, std::string &output, bool secure = false) :
-        loop_(loop), input_(std::move(input)), output_(output), secure_(secure) {}
+    // peer is the client address the exchange reports (JSON access log client_ip).
+    RecordingTransport(fiber::event::EventLoop &loop, std::string input, std::string &output, bool secure = false,
+                       fiber::net::SocketAddress peer = {}) :
+        loop_(loop), input_(std::move(input)), output_(output), remote_addr_(peer), secure_(secure) {}
 
     fiber::async::Task<fiber::common::IoResult<void>> shutdown(std::chrono::milliseconds) override {
         co_return fiber::common::IoResult<void>{};
@@ -205,6 +211,68 @@ ClientMetadataResolverOptions legacy_client_metadata_options() {
     return ClientMetadataResolverOptions{
             .mode = ClientMetadataMode::LegacyHeaders,
     };
+}
+
+// One request run the way AccessWorkerResources::handle runs it — inbound capture,
+// network-entry header synthesis, then telemetry — with the JSON access log captured
+// in memory instead of the log pipeline.
+using fiber::access_server::AccessJsonLogInbound;
+using fiber::access_server::apply_network_entry_headers;
+using fiber::access_server::capture_access_json_inbound;
+using fiber::access_server::install_access_log_channel;
+using fiber::access_server::set_access_json_log_sink;
+using fiber::access_server::uninstall_access_log_channel;
+using fiber::access_server::test::JsonAccessLogCapture;
+
+struct JsonRequestRun {
+    std::string response;
+    std::vector<std::string> lines; // one JSON access line per request, without the newline
+};
+
+const fiber::net::SocketAddress kJsonPeer{fiber::net::IpAddress::v4({198, 51, 100, 9}), 51000};
+
+fiber::async::DetachedTask run_json_request_on_loop(fiber::event::EventLoop *loop, const RouteConfigStore *store,
+                                                    AccessRequestScriptAdapter script_adapter, std::string_view entry,
+                                                    bool connection_secure, std::string request, std::string *output,
+                                                    std::promise<void> *done) {
+    auto transport =
+            std::make_unique<RecordingTransport>(*loop, std::move(request), *output, connection_secure, kJsonPeer);
+    AccessRequestHandler access_handler(store->snapshot_provider(), script_adapter, {}, {});
+    ClientMetadataResolver client_metadata_resolver;
+    fiber::http::HttpHandler handler = [&access_handler, &client_metadata_resolver,
+                                        entry](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+        const std::optional<AccessJsonLogInbound> inbound = capture_access_json_inbound(exchange);
+        (void) apply_network_entry_headers(const_cast<fiber::http::HttpHeaders &>(exchange.request_headers()),
+                                           exchange.remote_addr().ip(), entry, exchange.is_tls());
+        fiber::access_server::AccessRequestTelemetry telemetry(exchange, nullptr, nullptr, &client_metadata_resolver,
+                                                               inbound ? &*inbound : nullptr);
+        co_await access_handler.handle(exchange, telemetry);
+    };
+    fiber::http::Http1Connection connection(std::move(transport), handler, {});
+    co_await connection.run();
+    done->set_value();
+    co_return;
+}
+
+JsonRequestRun run_json_request(const RouteConfigStore &store, std::string request,
+                                AccessRequestScriptAdapter script_adapter = {}, std::string_view entry = {},
+                                bool connection_secure = false) {
+    JsonAccessLogCapture capture;
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    std::string output;
+    std::promise<void> done;
+    auto completed = done.get_future();
+    fiber::async::spawn(group.at(0), [&]() {
+        return run_json_request_on_loop(&group.at(0), &store, script_adapter, entry, connection_secure,
+                                        std::move(request), &output, &done);
+    });
+
+    EXPECT_EQ(completed.wait_for(2s), std::future_status::ready);
+    group.stop();
+    group.join();
+    return JsonRequestRun{.response = std::move(output), .lines = capture.lines()};
 }
 
 // connection_secure models a TLS listener through the recording transport. The
@@ -1821,6 +1889,297 @@ TEST(AccessRequestHandlerTest, KeepsRawUnderscoreHostOutsideTestMode) {
 
     EXPECT_TRUE(response.starts_with("HTTP/1.1 200 OK\r\n"));
     EXPECT_EQ(response_body(response), "host=api_gray.example.com");
+}
+
+// ---- JSON access log -------------------------------------------------------
+
+using fiber::access_server::test::json_field;
+using fiber::access_server::test::JsonAccessFields;
+using fiber::access_server::test::parse_json_access_line;
+
+// The one JSON access line of a run, decoded; the test fails on any other count
+// or on a line that is not a JSON object.
+JsonAccessFields only_line(const JsonRequestRun &run) {
+    EXPECT_EQ(run.lines.size(), 1u);
+    const std::optional<JsonAccessFields> fields =
+            parse_json_access_line(run.lines.empty() ? std::string{} : run.lines.front());
+    EXPECT_TRUE(fields.has_value()) << (run.lines.empty() ? std::string{} : run.lines.front());
+    return fields.value_or(JsonAccessFields{});
+}
+
+// "@timestamp": 2025-10-09T16:53:20+08:00, the local offset the process runs with.
+bool is_iso8601_second(std::string_view value) {
+    const int offset = fiber::access_server::local_utc_offset_minutes();
+    std::string expected_suffix(1, offset < 0 ? '-' : '+');
+    const int magnitude = offset < 0 ? -offset : offset;
+    for (const int part: {magnitude / 60 / 10, magnitude / 60 % 10, -1, magnitude % 60 / 10, magnitude % 60 % 10}) {
+        if (part < 0) {
+            expected_suffix.push_back(':');
+        } else {
+            expected_suffix.push_back(static_cast<char>('0' + part));
+        }
+    }
+    if (value.size() != 25 || value[10] != 'T' || value[13] != ':' || value[16] != ':' || value[4] != '-' ||
+        value[7] != '-') {
+        return false;
+    }
+    if (value.substr(19) != expected_suffix) {
+        return false;
+    }
+    for (const std::size_t index: {0u, 1u, 2u, 3u, 5u, 6u, 8u, 9u, 11u, 12u, 14u, 15u, 17u, 18u}) {
+        if (value[index] < '0' || value[index] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// "request_time": 0.003 — seconds with three decimals.
+bool is_seconds_with_millis(std::string_view value) {
+    if (value.size() < 5 || value[value.size() - 4] != '.') {
+        return false;
+    }
+    for (const char character: value) {
+        if (character != '.' && (character < '0' || character > '9')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The JSON access log is one line per request with the keys of the nginx
+// log_format. Request values are read as the client sent them; response values
+// are read from what went out.
+TEST(AccessRequestHandlerTest, WritesOneJsonAccessLinePerRequestWithTheNginxKeys) {
+    RouteConfigStore store;
+    publish(store, project({}, {response_route("/ready", "ready")}));
+
+    const std::string request = "GET /ready?x=1&y=%2F HTTP/1.1\r\n"
+                                "Host: api.example.com\r\n"
+                                "Cookie: sid=\"q\"; theme=dark\r\n"
+                                "Authorization: Basic YWxpY2U6c2VjcmV0\r\n"
+                                "User-Agent: agent/1 \"quoted\"\r\n"
+                                "Origin: https://origin.example\r\n"
+                                "Upgrade: websocket\r\n"
+                                "Referer: https://ref.example/page?r=\"1\"\r\n"
+                                "X-Forwarded-For: 203.0.113.5\r\n"
+                                "X-Forwarded-Proto: https\r\n"
+                                "HI-SPAN-ID: access-span-1\r\n"
+                                "traceparent: 00-11111111111111111111111111111111-2222222222222222-01\r\n"
+                                "Connection: close\r\n\r\n";
+    // The internet entry rewrites the forwarding headers for the upstream side; the
+    // line keeps the client's own values.
+    const JsonRequestRun run = run_json_request(store, request, {}, "internet");
+
+    ASSERT_EQ(run.lines.size(), 1u) << run.lines.size();
+    const JsonAccessFields fields = only_line(run);
+    ASSERT_EQ(fields.size(), 48u);
+    ASSERT_TRUE(run.response.starts_with("HTTP/1.1 200 OK\r\n")) << run.response;
+
+    EXPECT_TRUE(is_iso8601_second(json_field(fields, "@timestamp"))) << json_field(fields, "@timestamp");
+    EXPECT_EQ(json_field(fields, "server_addr"), "203.0.113.10");
+    // server_name is the project that served the request.
+    EXPECT_EQ(json_field(fields, "server_name"), "orders");
+    EXPECT_EQ(json_field(fields, "server_port"), "80");
+    EXPECT_EQ(json_field(fields, "server_protocol"), "HTTP/1.1");
+    EXPECT_EQ(json_field(fields, "client_ip"), "198.51.100.9");
+    // $remote_user: the Basic credential's user name.
+    EXPECT_EQ(json_field(fields, "client_user"), "alice");
+    EXPECT_EQ(json_field(fields, "status"), "200");
+    EXPECT_EQ(json_field(fields, "request_method"), "GET");
+    // The request head as received, in "Name: value" form: exactly what the client sent.
+    EXPECT_EQ(json_field(fields, "request_length"), std::to_string(request.size()));
+    EXPECT_TRUE(is_seconds_with_millis(json_field(fields, "request_time"))) << json_field(fields, "request_time");
+    EXPECT_EQ(json_field(fields, "request_url"), "/ready?x=1&y=%2F");
+    EXPECT_EQ(json_field(fields, "request_line"), "GET /ready?x=1&y=%2F HTTP/1.1");
+    // Response body bytes. The response head is not measured, so send_client_size carries
+    // the same number where nginx's $bytes_sent would include the head.
+    EXPECT_EQ(json_field(fields, "send_client_body_size"), "5");
+    EXPECT_EQ(json_field(fields, "send_client_size"), "5");
+
+    // No PROXY protocol, cache, or document root in this gateway.
+    EXPECT_EQ(json_field(fields, "proxy_protocol_addr"), "");
+    EXPECT_EQ(json_field(fields, "upstream_cache_status"), "");
+    EXPECT_EQ(json_field(fields, "realpath_root"), "");
+    EXPECT_EQ(json_field(fields, "document_root"), "");
+    // $proxy_add_x_forwarded_for: the client's header with the peer appended.
+    EXPECT_EQ(json_field(fields, "proxy_add_x_forward"), "203.0.113.5, 198.51.100.9");
+
+    // Header values verbatim, in the client's spelling.
+    EXPECT_EQ(json_field(fields, "http_host"), "api.example.com");
+    EXPECT_EQ(json_field(fields, "http_cookie"), "sid=\"q\"; theme=dark");
+    EXPECT_EQ(json_field(fields, "http_user_agent"), "agent/1 \"quoted\"");
+    EXPECT_EQ(json_field(fields, "http_origin"), "https://origin.example");
+    EXPECT_EQ(json_field(fields, "http_upgrade"), "websocket");
+    EXPECT_EQ(json_field(fields, "http_referer"), "https://ref.example/page?r=\"1\"");
+    EXPECT_EQ(json_field(fields, "http_x_forward"), "203.0.113.5");
+    // The entry synthesis replaced this header for the upstream request; the
+    // line still reports that the client declared https.
+    EXPECT_EQ(json_field(fields, "http_x_forwarded_proto"), "https");
+
+    EXPECT_EQ(json_field(fields, "https"), "");
+    EXPECT_EQ(json_field(fields, "http_scheme"), "http");
+    EXPECT_EQ(json_field(fields, "ssl_protocol"), "");
+    EXPECT_EQ(json_field(fields, "ssl_cipher"), "");
+    EXPECT_EQ(json_field(fields, "gzip_ratio"), "");
+    EXPECT_EQ(json_field(fields, "is_args"), "?");
+    EXPECT_EQ(json_field(fields, "args"), "x=1&y=%2F");
+    EXPECT_EQ(json_field(fields, "connection_requests"), "1");
+    EXPECT_FALSE(json_field(fields, "connection_number").empty());
+    EXPECT_EQ(json_field(fields, "connection_number").find_first_not_of("0123456789"), std::string::npos);
+
+    // A RESPONSE route talks to no upstream.
+    for (const std::string_view key:
+         {"proxy_port", "proxy_host", "upstream_host", "upstream_status", "upstream_response_time",
+          "upstream_header_time", "upstream_cookie_name", "upstream_response_length"}) {
+        EXPECT_EQ(json_field(fields, key), "") << key;
+    }
+
+    // Trace ids follow the Java ledger: the inbound HI-SPAN-ID, and the traceparent
+    // as the gateway uses it.
+    EXPECT_EQ(json_field(fields, "hi_trace_id"), "access-span-1");
+    EXPECT_EQ(json_field(fields, "trace_parent"), "00-11111111111111111111111111111111-2222222222222222-01");
+    EXPECT_EQ(json_field(fields, "http_authorization"), "Basic YWxpY2U6c2VjcmV0");
+}
+
+TEST(AccessRequestHandlerTest, JsonAccessLogDescribesTheTlsListenerThatServedTheRequest) {
+    RouteConfigStore store;
+    publish(store, project({}, {response_route("/ready", "ready")}));
+
+    const JsonRequestRun run =
+            run_json_request(store, "GET /ready HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n", {},
+                             "internet", /*connection_secure=*/true);
+
+    const JsonAccessFields fields = only_line(run);
+    ASSERT_EQ(fields.size(), 48u);
+    EXPECT_EQ(json_field(fields, "server_addr"), "203.0.113.10");
+    EXPECT_EQ(json_field(fields, "server_port"), "8443");
+    EXPECT_EQ(json_field(fields, "https"), "on");
+    EXPECT_EQ(json_field(fields, "http_scheme"), "https");
+    EXPECT_EQ(json_field(fields, "ssl_protocol"), "TLSv1.3");
+    EXPECT_EQ(json_field(fields, "ssl_cipher"), "TLS_AES_128_GCM_SHA256");
+    // The client sent no forwarding header. The entry synthesis adds X-Forwarded-Proto
+    // and X-Forwarded-For before routing; only the appended peer address shows up, in
+    // $proxy_add_x_forwarded_for.
+    EXPECT_EQ(json_field(fields, "http_x_forward"), "");
+    EXPECT_EQ(json_field(fields, "http_x_forwarded_proto"), "");
+    EXPECT_EQ(json_field(fields, "proxy_add_x_forward"), "198.51.100.9");
+}
+
+// Without the inbound HI-SPAN-ID and a CAT transaction there is no hi-trace-id,
+// and the gateway mints the traceparent it sends upstream.
+TEST(AccessRequestHandlerTest, JsonAccessLogMintsTheTraceparentAndLeavesHiTraceIdEmptyWithoutCat) {
+    RouteConfigStore store;
+    publish(store, project({}, {response_route("/ready", "ready")}));
+
+    const JsonRequestRun run =
+            run_json_request(store, "GET /ready HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n");
+
+    const JsonAccessFields fields = only_line(run);
+    ASSERT_EQ(fields.size(), 48u);
+    EXPECT_EQ(json_field(fields, "hi_trace_id"), "");
+    // "00-" trace-id "-" parent-id "-01": the generated W3C form.
+    const std::string trace_parent = json_field(fields, "trace_parent");
+    ASSERT_EQ(trace_parent.size(), 55u) << trace_parent;
+    EXPECT_EQ(trace_parent.substr(0, 3), "00-");
+    EXPECT_EQ(trace_parent.substr(35, 1), "-");
+    EXPECT_EQ(trace_parent.substr(52), "-01");
+    EXPECT_EQ(trace_parent.substr(3, 32).find_first_not_of("0123456789abcdef"), std::string::npos);
+    EXPECT_EQ(trace_parent.substr(36, 16).find_first_not_of("0123456789abcdef"), std::string::npos);
+    // Not all zero: a minted id, not the invalid traceparent.
+    EXPECT_NE(trace_parent.substr(3, 32), std::string(32, '0'));
+}
+
+// The response byte counts are the body on the wire, for script responses and for compressed
+// (chunked) responses as well; the response head is not measured, so send_client_size equals
+// send_client_body_size.
+TEST(AccessRequestHandlerTest, JsonAccessLogCountsTheResponseBodyOfScriptAndCompressedResponses) {
+    AccessScriptRuntime scripts;
+    RouteConfig json_route = script_route("/api", "resp.sendJson(200, {ok: true, name: 'x'});");
+    const std::string large_body(16 * 1024, 's');
+    RouteConfig gzip_route =
+            script_route("/gz", "resp.setHeader('Content-Type', 'text/plain'); resp.send(200, '" + large_body + "');");
+    RouteConfigStore store(scripts.compiler_adapter());
+    publish(store, project({}, {std::move(json_route), std::move(gzip_route)}));
+
+    const JsonRequestRun script =
+            run_json_request(store, "GET /api HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n",
+                             scripts.request_adapter());
+    const JsonAccessFields script_fields = only_line(script);
+    ASSERT_EQ(script_fields.size(), 48u);
+    const std::string script_body(response_body(script.response));
+    EXPECT_EQ(json_field(script_fields, "status"), "200");
+    EXPECT_EQ(json_field(script_fields, "send_client_body_size"), std::to_string(script_body.size()));
+    EXPECT_EQ(json_field(script_fields, "send_client_size"), std::to_string(script_body.size()));
+    // Not compressed, so no ratio.
+    EXPECT_EQ(json_field(script_fields, "gzip_ratio"), "");
+
+    const JsonRequestRun gz = run_json_request(store,
+                                               "GET /gz HTTP/1.1\r\nHost: api.example.com\r\nAccept-Encoding: gzip\r\n"
+                                               "Connection: close\r\n\r\n",
+                                               scripts.request_adapter());
+    ASSERT_NE(gz.response.find("Content-Encoding: gzip\r\n"), std::string::npos) << gz.response;
+    const auto compressed = decode_chunked_body(gz.response);
+    ASSERT_TRUE(compressed.has_value());
+    const JsonAccessFields gz_fields = only_line(gz);
+    ASSERT_EQ(gz_fields.size(), 48u);
+    // The body on the wire is the compressed stream; its framing is not counted.
+    EXPECT_EQ(json_field(gz_fields, "send_client_body_size"), std::to_string(compressed->size()));
+    EXPECT_EQ(json_field(gz_fields, "send_client_size"), std::to_string(compressed->size()));
+    // $gzip_ratio: original size over compressed size.
+    const std::string ratio_text = json_field(gz_fields, "gzip_ratio");
+    const double ratio = std::stod(ratio_text);
+    EXPECT_NEAR(ratio, static_cast<double>(large_body.size()) / static_cast<double>(compressed->size()), 0.006);
+    EXPECT_GT(ratio, 1.0);
+}
+
+TEST(AccessRequestHandlerTest, JsonAccessLogCountsTheRequestBodyAndReportsUnmatchedRequests) {
+    RouteConfigStore store;
+    publish(store, project({}, {response_route("/ready", "ready")}));
+
+    // A RESPONSE route discards the request body; the bytes the client sent are still
+    // part of the request length.
+    const std::string post = "POST /ready HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 12\r\n"
+                             "Connection: close\r\n\r\nname=value&x";
+    const JsonRequestRun uploaded = run_json_request(store, post);
+    const JsonAccessFields uploaded_fields = only_line(uploaded);
+    ASSERT_EQ(uploaded_fields.size(), 48u);
+    ASSERT_TRUE(uploaded.response.starts_with("HTTP/1.1 200 OK\r\n")) << uploaded.response;
+    EXPECT_EQ(json_field(uploaded_fields, "request_method"), "POST");
+    EXPECT_EQ(json_field(uploaded_fields, "request_url"), "/ready");
+    EXPECT_EQ(json_field(uploaded_fields, "is_args"), "");
+    EXPECT_EQ(json_field(uploaded_fields, "request_length"), std::to_string(post.size()));
+
+    // No project owns this Host: the error response is logged like any other, with
+    // nothing to name.
+    const JsonRequestRun unknown =
+            run_json_request(store, "GET / HTTP/1.1\r\nHost: other.example\r\nConnection: close\r\n\r\n");
+    ASSERT_TRUE(unknown.response.starts_with("HTTP/1.1 404 ")) << unknown.response;
+    const JsonAccessFields unknown_fields = only_line(unknown);
+    ASSERT_EQ(unknown_fields.size(), 48u);
+    EXPECT_EQ(json_field(unknown_fields, "status"), "404");
+    EXPECT_EQ(json_field(unknown_fields, "server_name"), "");
+    EXPECT_EQ(json_field(unknown_fields, "http_host"), "other.example");
+}
+
+// With only the Java ledger configured, no request does any work for the JSON line.
+TEST(AccessRequestHandlerTest, JsonAccessLogStaysSilentWithoutTheJsonLedger) {
+    RouteConfigStore store;
+    publish(store, project({}, {response_route("/ready", "ready")}));
+
+    std::vector<std::string> lines;
+    const auto sink = +[](void *context, std::string_view line) noexcept {
+        static_cast<std::vector<std::string> *>(context)->emplace_back(line);
+    };
+    set_access_json_log_sink(sink, &lines);
+    install_access_log_channel("access-server-test-entry");
+    const std::string response =
+            run_request(store, "GET /ready HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n");
+    uninstall_access_log_channel();
+    set_access_json_log_sink(nullptr, nullptr);
+
+    ASSERT_TRUE(response.starts_with("HTTP/1.1 200 OK\r\n")) << response;
+    EXPECT_TRUE(lines.empty());
 }
 
 } // namespace

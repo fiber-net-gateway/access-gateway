@@ -2,10 +2,12 @@
 #define FIBER_ACCESS_SERVER_REQUEST_OBSERVABILITY_H
 
 #include "AccessEdgeFunctionTransaction.h"
+#include "AccessJsonLog.h"
 #include "AccessProviderTransaction.h"
 #include "AccessServerMetrics.h"
 
 #include <chrono>
+#include <cstddef>
 #include <optional>
 #include <string_view>
 
@@ -18,7 +20,8 @@ class CatClient;
 
 namespace fiber::http {
 class HttpExchange;
-}
+class HttpHeaders;
+} // namespace fiber::http
 
 namespace fiber::access_server {
 
@@ -54,8 +57,11 @@ struct AccessClusterSelection {
 // accounting. Request execution and trace propagation remain explicit inputs.
 class RequestObservability final {
 public:
+    // json_inbound carries the pre-synthesis forwarding headers for the JSON access log
+    // (see AccessJsonLogInbound); nullptr reads them from the exchange as it is now.
     RequestObservability(http::HttpExchange &exchange, AccessServerMetrics::Worker *metrics, cat::CatClient *cat_client,
-                         const ClientMetadata &client_metadata, TracePropagation &trace) noexcept;
+                         const ClientMetadata &client_metadata, TracePropagation &trace,
+                         const AccessJsonLogInbound *json_inbound = nullptr) noexcept;
 
     RequestObservability(const RequestObservability &) = delete;
     RequestObservability &operator=(const RequestObservability &) = delete;
@@ -123,6 +129,21 @@ public:
     void mark_io_error(ScriptExecutionContext &execution, common::IoErr error) noexcept;
     void set_upstream(ScriptExecutionContext &execution, const ProxyUpstreamEndpoint &endpoint) noexcept;
     void record_cluster_selection(const AccessClusterSelection &selection) noexcept;
+    // JSON access log. Every method below is a no-op while that log is disabled.
+    // hi_trace_id is the inbound HI-SPAN-ID or the root transaction's message id, the value
+    // the Java ledger logs in the same column; trace_parent is the W3C traceparent.
+    void note_trace_ids(std::string_view hi_trace_id, std::string_view trace_parent) noexcept {
+        json_log_.set_trace_ids(hi_trace_id, trace_parent);
+    }
+    // One upstream attempt, from selection until the executor leaves it.
+    void begin_upstream_attempt() noexcept { json_log_.begin_upstream_attempt(); }
+    void record_upstream_selection(const ProxyUpstreamEndpoint &endpoint) noexcept;
+    void record_upstream_response(int status, const http::HttpHeaders &upstream_headers) noexcept {
+        json_log_.record_upstream_response(status, upstream_headers);
+    }
+    void record_upstream_failure(common::IoErr error) noexcept { json_log_.record_upstream_failure(error); }
+    void finish_upstream_attempt() noexcept { json_log_.finish_upstream_attempt(); }
+    void note_request_body_bytes(std::uint64_t bytes) noexcept { json_log_.add_request_body_bytes(bytes); }
     [[nodiscard]] AccessProviderTransaction start_provider_transaction(std::string_view name) noexcept;
     // One child transaction per actually-executed edge function; the edge
     // executor owns its lifecycle (phase + cost tags + terminal status).
@@ -136,12 +157,15 @@ private:
     void add_root_data(std::string_view key, std::string_view value) noexcept;
     void mark_failed(ScriptExecutionContext &execution, std::string_view error) noexcept;
     void update_transaction_name(ScriptExecutionContext &execution) noexcept;
+    void write_json_access_log(const http::HttpExchange &exchange, std::int64_t request_millis) noexcept;
 
     AccessServerMetrics::Worker *metrics_ = nullptr;
     std::chrono::steady_clock::time_point started_{};
     cat::Transaction root_;
     cat::Event websocket_event_;
     std::chrono::steady_clock::time_point websocket_started_{};
+    // Capture for the JSON access line written at finish().
+    AccessJsonLogState json_log_;
     std::string_view project_;
     std::string_view host_pattern_;
     std::string_view route_;

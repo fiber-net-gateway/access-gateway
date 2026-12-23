@@ -361,6 +361,7 @@ void record_provider_failure(AccessProviderTransaction &provider, AccessRequestT
                              ProxyAttemptMetricScope &attempt, const ProxyFailure &proxy_failure,
                              const ProxyUpstreamEndpoint &endpoint) noexcept {
     telemetry.record_proxy_failure(metric_failure_phase(proxy_failure.phase));
+    telemetry.record_upstream_failure(proxy_failure.io_error);
     const std::string_view error_label = proxy_error_label(proxy_failure.phase, proxy_failure.io_error);
     if (!error_label.empty()) {
         telemetry.record_proxy_transport_error(endpoint.provider_name, endpoint.host_header, error_label);
@@ -768,10 +769,13 @@ public:
     // lazily when an edge function evaluated $req.body. Its read_body() drains
     // cached prefix chunks first and then falls through to exchange.read_body(),
     // so every chunk passes through the exact same framing and size checks.
+    // telemetry counts the bytes read straight from the exchange for the JSON
+    // access log; reads through the prefetched cache are counted there.
     ProxyRequestBodyReader(http::HttpExchange &exchange, const http::HttpBodySpec &body_spec,
-                           std::size_t max_request_body_size, PrefetchedRequestBody *prefetched = nullptr) noexcept :
+                           std::size_t max_request_body_size, AccessRequestTelemetry &telemetry,
+                           PrefetchedRequestBody *prefetched = nullptr) noexcept :
         exchange_(exchange), forward_state_(body_spec), content_length_(body_spec.is_content_length()),
-        max_request_body_size_(max_request_body_size), prefetched_(prefetched) {}
+        max_request_body_size_(max_request_body_size), telemetry_(telemetry), prefetched_(prefetched) {}
 
     async::Task<common::IoResult<mem::IoBufChain>> read_body(std::size_t max_bytes,
                                                              std::chrono::milliseconds timeout) noexcept {
@@ -793,6 +797,9 @@ public:
             co_return std::unexpected(common::IoErr::MessageTooLarge);
         }
         received_body_ += body_bytes;
+        if (prefetched_ == nullptr) {
+            telemetry_.record_request_body_read(body_bytes);
+        }
         // Counts bytes accepted toward the upstream Content-Length budget at
         // read time; the sink re-checks the same budget per write, so buffered
         // aggregation (which regroups the writes) cannot desync it.
@@ -820,6 +827,7 @@ private:
     http::proxy_core::RequestBodyForwardState forward_state_;
     bool content_length_ = false;
     std::size_t max_request_body_size_ = 0;
+    AccessRequestTelemetry &telemetry_;
     std::size_t received_body_ = 0;
     bool limit_exceeded_ = false;
     bool length_mismatch_ = false;
@@ -1085,7 +1093,7 @@ async::Task<Result<void>> UpstreamAttempt::run() noexcept {
 
     const http::HttpBodySpec &request_body = request_plan_.body_spec();
     if (!request_plan_.request_end_stream()) {
-        ProxyRequestBodyReader body_reader(exchange_, request_body, input_.max_request_body_size,
+        ProxyRequestBodyReader body_reader(exchange_, request_body, input_.max_request_body_size, telemetry_,
                                            input_.prefetched_body);
         ProxyRequestBodyWriter body_writer(upstream);
         RequestBodyStatsScope request_body_stats(provider_, body_reader, telemetry_, body_writer, endpoint_);
@@ -1167,6 +1175,7 @@ async::Task<Result<void>> UpstreamAttempt::run() noexcept {
                 // a stage failure the way the retired whole-execute race did.
                 (void) upstream.abort(closed.error());
                 attempt_metrics_.aborted();
+                telemetry_.record_upstream_failure(closed.error());
                 provider_.fail("canceled", closed.error());
                 co_return std::unexpected(Err::from_error(closed.error()));
             }
@@ -1175,6 +1184,7 @@ async::Task<Result<void>> UpstreamAttempt::run() noexcept {
             // the in-flight upstream exchange is torn down rather than pooled.
             (void) upstream.abort(common::IoErr::Canceled);
             attempt_metrics_.aborted();
+            telemetry_.record_upstream_failure(common::IoErr::Canceled);
             provider_.fail_with_event("CALL_ERROR", "client_abort", "read_response_header", common::IoErr::Canceled);
             co_return std::unexpected(Err::from_error(common::IoErr::Canceled));
         }
@@ -1195,6 +1205,9 @@ async::Task<Result<void>> UpstreamAttempt::run() noexcept {
     // Java commits the access-log line when sendForResp's Single completes at
     // response-head arrival; later body or tunnel failures leave it unchanged.
     access_log_.mark_response(upstream_head->status_code);
+    // The JSON access log stops its header time at the same moment and keeps
+    // the upstream's Set-Cookie fields.
+    telemetry_.record_upstream_response(upstream_head->status_code, upstream_head->headers);
     // Dynamic provider series commit at the same point: the upstream proved it
     // is serving. Body transfers that fail afterwards belong to the proxy-error
     // family, not to this one.
@@ -1596,6 +1609,14 @@ async::Task<Result<void>> ProxyExecutor::execute_impl(http::HttpExchange &exchan
         // before a usable plan exists leave it unarmed (no line); connect and
         // later failures commit status 1 ("001").
         CompatAccessLogAttempt access_log(access_log_request, exchange);
+        // The JSON access log records one entry per attempt, from selection until this
+        // loop body is left. The scope closes it on every exit — after the attempt-scoped
+        // objects above it have flushed their byte accounting into the entry.
+        telemetry.begin_upstream_attempt();
+        struct UpstreamAttemptLogScope final {
+            AccessRequestTelemetry &telemetry;
+            ~UpstreamAttemptLogScope() noexcept { telemetry.finish_upstream_attempt(); }
+        } attempt_log{telemetry};
         auto selected = proxy.address_selector->select_address(
                 cluster_override,
                 std::span<const std::uint64_t>(excluded_selection_tokens.data(), excluded_selection_token_count));
@@ -1668,6 +1689,7 @@ async::Task<Result<void>> ProxyExecutor::execute_impl(http::HttpExchange &exchan
         const std::string_view provider_name =
                 selected->provider_name.empty() ? selected->host_header : selected->provider_name;
         access_log.arm(provider_name, connection_key.host(), request_plan.request_head().target);
+        telemetry.record_upstream_selection(*selected);
         AccessProviderTransaction provider_transaction = telemetry.start_provider_transaction(provider_name);
         provider_transaction.add_upstream(selected->host_header, attempt + 1);
         provider_transaction.add_uri(request_plan.request_head().target);

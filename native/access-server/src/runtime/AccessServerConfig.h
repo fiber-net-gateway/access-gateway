@@ -109,6 +109,9 @@ public:
     // Directory of the Java-compatible access log (access.log and rotated
     // access.log.<utc-stamp>.<sequence> archives); empty disables file logging.
     [[nodiscard]] std::string_view access_log_directory() const noexcept { return access_log_directory_; }
+    // Whether ACCESS_SERVER_JSON_ACCESS_LOG_ENABLED asked for the JSON access log
+    // (access-json.log beside access.log, one line per request). Default false.
+    [[nodiscard]] bool json_access_log_enabled() const noexcept { return json_access_log_enabled_; }
     [[nodiscard]] const UpstreamTlsClientPolicy &upstream_tls_client_policy() const noexcept {
         return upstream_tls_client_policy_;
     }
@@ -157,7 +160,8 @@ private:
                        std::size_t default_max_response_body_size, bool test_mode, bool edge_function_fail_close,
                        std::size_t edge_function_body_prefix_bytes,
                        ClientMetadataResolverOptions client_metadata_options, std::string network_entry,
-                       std::string access_log_directory, UpstreamTlsClientPolicy upstream_tls_client_policy,
+                       std::string access_log_directory, bool json_access_log_enabled,
+                       UpstreamTlsClientPolicy upstream_tls_client_policy,
                        std::chrono::milliseconds upstream_connect_timeout,
                        ProxyHappyEyeballsPolicy happy_eyeballs_policy, AccessDnsMode dns_mode,
                        std::string dns_resolver_config_path, dns::DnsNameserverList dns_override_nameservers,
@@ -188,6 +192,7 @@ private:
     ClientMetadataResolverOptions client_metadata_options_;
     std::string network_entry_;
     std::string access_log_directory_;
+    bool json_access_log_enabled_ = false;
     UpstreamTlsClientPolicy upstream_tls_client_policy_;
     std::chrono::milliseconds upstream_connect_timeout_{3000};
     ProxyHappyEyeballsPolicy happy_eyeballs_policy_;

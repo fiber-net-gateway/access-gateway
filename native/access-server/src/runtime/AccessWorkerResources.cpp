@@ -1,6 +1,7 @@
 #include "AccessWorkerResources.h"
 
 #include "../execution/NetworkEntryHeaders.h"
+#include "../observability/AccessJsonLog.h"
 #include "../observability/AccessRequestTelemetry.h"
 
 #include <utility>
@@ -92,12 +93,17 @@ async::Task<void> AccessWorkerResources::handle(http::HttpExchange &exchange) no
     // HttpExchange only exposes request_headers() as const; the exchange is
     // non-const here, so mutating through the reference is defined behavior.
     // TODO(upstream): replace with a mutable accessor on HttpExchange.
+    // The JSON access log needs the client's own forwarding headers and the
+    // request head as received, so they are copied before the synthesis below
+    // rewrites them (nothing is copied while that log is off).
+    const std::optional<AccessJsonLogInbound> json_inbound = capture_access_json_inbound(exchange);
     if (!apply_network_entry_headers(const_cast<http::HttpHeaders &>(exchange.request_headers()),
                                      exchange.remote_addr().ip(), network_entry_, exchange.is_tls())) {
         co_return;
     }
     AccessServerMetrics::Worker &worker = metrics_.worker(event::EventLoop::current().group_index());
-    AccessRequestTelemetry telemetry(exchange, &worker, cat_client_, &client_metadata_resolver_);
+    AccessRequestTelemetry telemetry(exchange, &worker, cat_client_, &client_metadata_resolver_,
+                                     json_inbound ? &*json_inbound : nullptr);
     telemetry.attach_script_services(script_http_services_);
     if (!http3_alt_svc_.empty()) {
         (void) telemetry.response_headers().set("Alt-Svc", http3_alt_svc_);

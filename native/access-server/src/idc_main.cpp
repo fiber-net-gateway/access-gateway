@@ -289,14 +289,16 @@ int main(int argc, char **argv) {
             {
                     .console_appender = "idc_access_server_stderr",
                     .access_appender = "idc_access_server_access_log",
+                    .json_access_appender = "idc_access_server_access_json_log",
             },
-            config.access_log_directory());
+            config.access_log_directory(), config.json_access_log_enabled());
     if (!log_config) {
         std::cerr << "failed to build idc-access-server logging configuration: " << log_config.error().message << '\n';
         return 1;
     }
     const fiber::log::AppenderId primary_log_appender = log_config->primary_appender;
     const fiber::log::AppenderId access_log_appender = log_config->access_appender;
+    const bool json_access_log = log_config->json_access_appender != fiber::log::kInvalidAppenderId;
     auto logging_started = fiber::log::LoggerManager::global().initialize(std::move(log_config->config));
     if (!logging_started) {
         std::cerr << "failed to initialize idc-access-server logging: " << logging_started.error().message << '\n';
@@ -305,9 +307,11 @@ int main(int argc, char **argv) {
     LoggingShutdownGuard logging_guard;
     // Java-compatible access log rides the shared LogWorker pipeline, named
     // after this gateway's entry. An empty directory (or an unwritable one)
-    // leaves the channel uninstalled; the executor then skips emission.
+    // leaves the channel uninstalled; the executor then skips emission. The
+    // JSON access log rides the same channel and needs it installed too.
     if (access_log_appender != fiber::log::kInvalidAppenderId) {
-        fiber::access_server::install_access_log_channel("access-server-" + std::string(config.network_entry()));
+        fiber::access_server::install_access_log_channel("access-server-" + std::string(config.network_entry()),
+                                                         json_access_log);
     }
 
     const fiber::util::CpuConcurrency cpu = fiber::util::detect_cpu_concurrency();

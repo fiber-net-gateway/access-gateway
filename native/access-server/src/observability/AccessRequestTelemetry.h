@@ -4,11 +4,13 @@
 #include "../execution/ClientMetadata.h"
 #include "../routing/RequestTraceServices.h"
 #include "AccessEdgeFunctionTransaction.h"
+#include "AccessJsonLog.h"
 #include "AccessProviderTransaction.h"
 #include "RequestObservability.h"
 #include "ScriptExecutionContext.h"
 #include "TracePropagation.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -43,9 +45,11 @@ class ClientMetadataResolver;
 // one place while separating scripting, propagation, and observability policy.
 class AccessRequestTelemetry final : public common::NonCopyable, public common::NonMovable {
 public:
+    // json_inbound carries the request's forwarding headers as the client sent them, for the
+    // JSON access log; see AccessJsonLogInbound.
     AccessRequestTelemetry(http::HttpExchange &exchange, AccessServerMetrics::Worker *metrics,
-                           cat::CatClient *cat_client,
-                           const ClientMetadataResolver *client_metadata_resolver = nullptr) noexcept;
+                           cat::CatClient *cat_client, const ClientMetadataResolver *client_metadata_resolver = nullptr,
+                           const AccessJsonLogInbound *json_inbound = nullptr) noexcept;
     ~AccessRequestTelemetry() noexcept;
 
     void set_project(std::string_view project, std::string_view effective_host,
@@ -158,6 +162,19 @@ public:
         observability_.start_websocket_session(name, extended_connect);
     }
     void finish_websocket_session(bool closed) noexcept { observability_.finish_websocket_session(closed); }
+    // JSON access log. Each call is a no-op while that log is disabled.
+    void begin_upstream_attempt() noexcept { observability_.begin_upstream_attempt(); }
+    void record_upstream_selection(const ProxyUpstreamEndpoint &endpoint) noexcept {
+        observability_.record_upstream_selection(endpoint);
+    }
+    void record_upstream_response(int status, const http::HttpHeaders &upstream_headers) noexcept {
+        observability_.record_upstream_response(status, upstream_headers);
+    }
+    void record_upstream_failure(common::IoErr error) noexcept { observability_.record_upstream_failure(error); }
+    void finish_upstream_attempt() noexcept { observability_.finish_upstream_attempt(); }
+    // Request body bytes this executor read from the exchange itself. Readers that go through
+    // prefetched_body() are counted there instead, so every byte is reported once.
+    void record_request_body_read(std::uint64_t bytes) noexcept { observability_.note_request_body_bytes(bytes); }
 
     [[nodiscard]] std::string_view trace_id() const noexcept { return trace_.trace_id(); }
     [[nodiscard]] std::string_view trace_message_id() const noexcept { return trace_.trace_message_id(); }

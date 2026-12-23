@@ -39,6 +39,7 @@
 #include <fiber/net/TcpStream.h>
 #include <openssl/sha.h>
 #include "HttpTransportStub.h"
+#include "JsonAccessLogSupport.h"
 #include "config/AccessConfig.h"
 #include "config/AccessConfigLimits.h"
 #include "execution/AccessRequestHandler.h"
@@ -4983,6 +4984,333 @@ TEST(ProxyExecutorTest, WritesJavaCompatibleAccessLogLinesPerProxyAttempt) {
     EXPECT_EQ(fourth[4], "-");
     EXPECT_EQ(fourth[17], "200");
     EXPECT_LT(std::stoll(fourth[18]), 0) << fourth[18];
+}
+
+// ---- JSON access log -------------------------------------------------------
+
+using fiber::access_server::test::json_field;
+using fiber::access_server::test::JsonAccessFields;
+using fiber::access_server::test::parse_json_access_line;
+
+std::vector<std::string> read_log_lines(const std::string &path) {
+    std::ifstream file(path, std::ios::binary);
+    const std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    std::vector<std::string> lines;
+    for (std::size_t position = 0; position < content.size();) {
+        const std::size_t newline = content.find('\n', position);
+        lines.push_back(
+                content.substr(position, newline == std::string::npos ? std::string::npos : newline - position));
+        if (newline == std::string::npos) {
+            break;
+        }
+        position = newline + 1;
+    }
+    return lines;
+}
+
+// A proxied request produces one JSON access line. Its upstream fields describe
+// the attempt that served it: the address dialed, the upstream status, the
+// upstream's Set-Cookie fields, and the bytes and time of the exchange.
+TEST(ProxyExecutorTest, RecordsTheUpstreamAttemptOfAProxiedRequestInTheJsonAccessLog) {
+    fiber::access_server::test::JsonAccessLogCapture capture;
+    fiber::event::EventLoopGroup group(1);
+    fiber::http::StealableHttp1ConnectionPoolSet pool(group);
+    ASSERT_TRUE(pool.init());
+
+    UpstreamState upstream_state;
+    upstream_state.response = {
+            .status = 200,
+            .headers = {{"Set-Cookie", "sid=1; Path=/"},
+                        {"Content-Type", "text/plain"},
+                        {"Set-Cookie", "theme=dark; Path=/"}},
+            .body = std::string("hello"),
+    };
+    std::promise<std::uint16_t> port_promise;
+    std::promise<TestHttpServer> server_promise;
+    auto port_future = port_promise.get_future();
+    auto server_future = server_promise.get_future();
+    group.start();
+    fiber::async::spawn(group.at(0),
+                        [&]() { return start_server(&group.at(0), &upstream_state, &port_promise, &server_promise); });
+
+    TestHttpServer server = server_future.get();
+    ASSERT_NE(server.server, nullptr);
+    const std::uint16_t port = port_future.get();
+    ASSERT_NE(port, 0);
+
+    fiber::access_server::RouteConfigStore store;
+    auto published = store.apply("orders", proxy_response_project_config(port));
+    ASSERT_TRUE(published) << published.error().message;
+    fiber::access_server::ProxyExecutor executor(pool);
+
+    const std::string address = "127.0.0.1:" + std::to_string(port);
+    std::string output;
+    std::promise<void> request_promise;
+    auto request_future = request_promise.get_future();
+    const std::string request = "POST /proxy HTTP/1.1\r\n"
+                                "Host: api.example.com\r\n"
+                                "X-Forwarded-For: 203.0.113.5\r\n"
+                                "Content-Length: 5\r\n"
+                                "Connection: close\r\n\r\n"
+                                "world";
+    fiber::async::spawn(group.at(0), [&]() {
+        return run_downstream(&group.at(0), &store, executor.adapter(), request, &output, &request_promise);
+    });
+    ASSERT_EQ(request_future.wait_for(5s), std::future_status::ready);
+    EXPECT_NE(output.find("HTTP/1.1 200"), std::string::npos) << output;
+
+    std::promise<void> shutdown_promise;
+    auto shutdown_future = shutdown_promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() { return shutdown(&pool, &server, &shutdown_promise); });
+    ASSERT_EQ(shutdown_future.wait_for(2s), std::future_status::ready);
+    group.stop();
+    group.join();
+
+    ASSERT_EQ(capture.lines().size(), 1u) << capture.lines().size();
+    const std::optional<JsonAccessFields> fields = parse_json_access_line(capture.lines().front());
+    ASSERT_TRUE(fields.has_value()) << capture.lines().front();
+    ASSERT_EQ(fields->size(), 48u);
+    EXPECT_EQ(json_field(*fields, "server_name"), "orders");
+    EXPECT_EQ(json_field(*fields, "status"), "200");
+    EXPECT_EQ(json_field(*fields, "request_method"), "POST");
+    EXPECT_EQ(json_field(*fields, "request_url"), "/proxy");
+    // The request body read from the client is part of the request length.
+    EXPECT_EQ(json_field(*fields, "request_length"), std::to_string(request.size()));
+    EXPECT_EQ(json_field(*fields, "send_client_body_size"), "5");
+    EXPECT_EQ(json_field(*fields, "http_x_forward"), "203.0.113.5");
+    EXPECT_EQ(json_field(*fields, "upstream_host"), address);
+    EXPECT_EQ(json_field(*fields, "upstream_status"), "200");
+    EXPECT_EQ(json_field(*fields, "upstream_response_length"), "5");
+    // Only the Set-Cookie fields of the upstream response, in wire order.
+    EXPECT_EQ(json_field(*fields, "upstream_cookie_name"), "sid=1; Path=/, theme=dark; Path=/");
+    // A static-address route proxies to the instance itself.
+    EXPECT_EQ(json_field(*fields, "proxy_host"), address);
+    EXPECT_EQ(json_field(*fields, "proxy_port"), std::to_string(port));
+    const std::string response_time = json_field(*fields, "upstream_response_time");
+    const std::string header_time = json_field(*fields, "upstream_header_time");
+    EXPECT_EQ(response_time.find(','), std::string::npos) << response_time;
+    EXPECT_EQ(header_time.find(','), std::string::npos) << header_time;
+    // The header arrives before the body is done.
+    EXPECT_LE(std::stod(header_time), std::stod(response_time));
+    // No CAT client and no inbound HI-SPAN-ID: nothing to log for hi_trace_id.
+    EXPECT_EQ(json_field(*fields, "hi_trace_id"), "");
+}
+
+// A refused dial is an attempt with no upstream response. nginx reports it in
+// $upstream_status with the status the client would have seen (502), and so does
+// the line; the re-selection that finds nothing is one more such attempt.
+TEST(ProxyExecutorTest, ReportsRefusedUpstreamDialsInTheJsonAccessLog) {
+    fiber::access_server::test::JsonAccessLogCapture capture;
+    fiber::event::EventLoopGroup group(1);
+    fiber::http::StealableHttp1ConnectionPoolSet pool(group);
+    ASSERT_TRUE(pool.init());
+
+    UpstreamState upstream_state;
+    std::promise<std::uint16_t> port_promise;
+    std::promise<TestHttpServer> server_promise;
+    auto port_future = port_promise.get_future();
+    auto server_future = server_promise.get_future();
+    group.start();
+    fiber::async::spawn(group.at(0),
+                        [&]() { return start_server(&group.at(0), &upstream_state, &port_promise, &server_promise); });
+
+    TestHttpServer server = server_future.get();
+    ASSERT_NE(server.server, nullptr);
+    const std::uint16_t port = port_future.get();
+    ASSERT_NE(port, 0);
+
+    // Stop the fixture to free the port: the route's only address now refuses
+    // connections.
+    std::promise<void> dead_promise;
+    auto dead_future = dead_promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        server.server->stop();
+        co_await server.server->stop_and_wait();
+        co_await server.serve_tasks->join();
+        delete server.server;
+        server.server = nullptr;
+        dead_promise.set_value();
+    });
+    ASSERT_EQ(dead_future.wait_for(2s), std::future_status::ready);
+
+    fiber::access_server::RouteConfigStore store;
+    auto published = store.apply("orders", proxy_response_project_config(port));
+    ASSERT_TRUE(published) << published.error().message;
+    fiber::access_server::ProxyExecutor executor(pool);
+
+    std::string output;
+    std::promise<void> request_promise;
+    auto request_future = request_promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() {
+        return run_downstream(&group.at(0), &store, executor.adapter(),
+                              "GET /proxy HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n", &output,
+                              &request_promise);
+    });
+    ASSERT_EQ(request_future.wait_for(5s), std::future_status::ready);
+    EXPECT_NE(output.find("HTTP/1.1 502 Bad Gateway\r\n"), std::string::npos);
+
+    std::promise<void> shutdown_promise;
+    auto shutdown_future = shutdown_promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        co_await pool.shutdown_async();
+        shutdown_promise.set_value();
+    });
+    ASSERT_EQ(shutdown_future.wait_for(2s), std::future_status::ready);
+    group.stop();
+    group.join();
+
+    const std::string address = "127.0.0.1:" + std::to_string(port);
+    ASSERT_EQ(capture.lines().size(), 1u) << capture.lines().size();
+    const std::optional<JsonAccessFields> fields = parse_json_access_line(capture.lines().front());
+    ASSERT_TRUE(fields.has_value()) << capture.lines().front();
+    ASSERT_EQ(fields->size(), 48u);
+    EXPECT_EQ(json_field(*fields, "status"), "502");
+    // The refused dial, then the selection that found no other address (an empty
+    // $upstream_addr element).
+    EXPECT_EQ(json_field(*fields, "upstream_host"), address + ", ");
+    EXPECT_EQ(json_field(*fields, "upstream_status"), "502, 502");
+    EXPECT_EQ(json_field(*fields, "upstream_response_length"), "0, 0");
+    EXPECT_EQ(json_field(*fields, "upstream_cookie_name"), "");
+    EXPECT_EQ(json_field(*fields, "proxy_host"), address);
+    EXPECT_EQ(json_field(*fields, "proxy_port"), std::to_string(port));
+    for (const std::string_view key: {"upstream_response_time", "upstream_header_time"}) {
+        const std::string times = json_field(*fields, key);
+        EXPECT_EQ(std::count(times.begin(), times.end(), ','), 1) << key;
+        EXPECT_EQ(times.find('-'), std::string::npos) << times;
+    }
+}
+
+// End-to-end through the production logging configuration: the JSON ledger is a
+// second MessageOnly file beside the Java one, each bound to its own logger.
+// Like the Java-ledger test, this initializes the process-global LoggerManager.
+TEST(ProxyExecutorTest, WritesTheJsonAccessLogBesideTheJavaLedger) {
+    class JsonLedgerLoggingGuard final {
+    public:
+        JsonLedgerLoggingGuard() {
+            std::string pattern = "/tmp/access-json-log-executor-test-XXXXXX";
+            std::vector<char> buffer(pattern.begin(), pattern.end());
+            buffer.push_back('\0');
+            created_ = ::mkdtemp(buffer.data()) != nullptr;
+            if (!created_) {
+                return;
+            }
+            directory_ = buffer.data();
+            auto logging = fiber::access_server::make_access_process_logging_config(
+                    {
+                            .console_appender = "access_server_test_stderr",
+                            .access_appender = "access_server_test_access_log",
+                            .json_access_appender = "access_server_test_access_json_log",
+                    },
+                    directory_, /*json_access_log=*/true);
+            if (!logging || logging->access_appender == fiber::log::kInvalidAppenderId ||
+                logging->json_access_appender == fiber::log::kInvalidAppenderId) {
+                return;
+            }
+            if (!fiber::log::LoggerManager::global().initialize(std::move(logging->config))) {
+                return;
+            }
+            initialized_ = true;
+            fiber::access_server::install_access_log_channel("access-server-test-entry", /*json_access_log=*/true);
+            ready_ = fiber::access_server::access_log_channel() != nullptr;
+        }
+
+        ~JsonLedgerLoggingGuard() {
+            fiber::access_server::uninstall_access_log_channel();
+            if (initialized_) {
+                fiber::log::LoggerManager::global().shutdown();
+            }
+            if (created_) {
+                if (DIR *handle = ::opendir(directory_.c_str()); handle != nullptr) {
+                    while (const dirent *item = ::readdir(handle)) {
+                        const std::string_view name(item->d_name);
+                        if (name != "." && name != "..") {
+                            (void) ::unlink((directory_ + "/" + std::string(name)).c_str());
+                        }
+                    }
+                    ::closedir(handle);
+                }
+                (void) ::rmdir(directory_.c_str());
+            }
+        }
+
+        JsonLedgerLoggingGuard(const JsonLedgerLoggingGuard &) = delete;
+        JsonLedgerLoggingGuard &operator=(const JsonLedgerLoggingGuard &) = delete;
+
+        [[nodiscard]] bool ready() const noexcept { return ready_; }
+        [[nodiscard]] const std::string &directory() const noexcept { return directory_; }
+
+    private:
+        std::string directory_;
+        bool created_ = false;
+        bool initialized_ = false;
+        bool ready_ = false;
+    };
+
+    JsonLedgerLoggingGuard guard;
+    ASSERT_TRUE(guard.ready());
+
+    fiber::event::EventLoopGroup group(1);
+    fiber::http::StealableHttp1ConnectionPoolSet pool(group);
+    ASSERT_TRUE(pool.init());
+
+    UpstreamState upstream_state;
+    upstream_state.response = {.status = 200, .body = std::string("ok")};
+    std::promise<std::uint16_t> port_promise;
+    std::promise<TestHttpServer> server_promise;
+    auto port_future = port_promise.get_future();
+    auto server_future = server_promise.get_future();
+    group.start();
+    fiber::async::spawn(group.at(0),
+                        [&]() { return start_server(&group.at(0), &upstream_state, &port_promise, &server_promise); });
+
+    TestHttpServer server = server_future.get();
+    ASSERT_NE(server.server, nullptr);
+    const std::uint16_t port = port_future.get();
+    ASSERT_NE(port, 0);
+
+    fiber::access_server::RouteConfigStore store;
+    auto published = store.apply("orders", proxy_response_project_config(port));
+    ASSERT_TRUE(published) << published.error().message;
+    fiber::access_server::ProxyExecutor executor(pool);
+
+    std::string output;
+    std::promise<void> request_promise;
+    auto request_future = request_promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() {
+        return run_downstream(&group.at(0), &store, executor.adapter(),
+                              "GET /proxy HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n", &output,
+                              &request_promise);
+    });
+    ASSERT_EQ(request_future.wait_for(5s), std::future_status::ready);
+
+    std::promise<void> shutdown_promise;
+    auto shutdown_future = shutdown_promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() { return shutdown(&pool, &server, &shutdown_promise); });
+    ASSERT_EQ(shutdown_future.wait_for(2s), std::future_status::ready);
+    group.stop();
+    group.join();
+
+    // A synchronous flush guarantees both files are complete here.
+    fiber::log::LoggerManager::global().flush();
+    const std::vector<std::string> json_lines = read_log_lines(guard.directory() + "/access-json.log");
+    const std::vector<std::string> java_lines = read_log_lines(guard.directory() + "/access.log");
+    ASSERT_EQ(json_lines.size(), 1u);
+    ASSERT_EQ(java_lines.size(), 1u);
+
+    const std::optional<JsonAccessFields> fields = parse_json_access_line(json_lines.front());
+    ASSERT_TRUE(fields.has_value()) << json_lines.front();
+    EXPECT_EQ(fields->size(), 48u);
+    EXPECT_EQ(json_field(*fields, "status"), "200");
+    EXPECT_EQ(json_field(*fields, "upstream_host"), "127.0.0.1:" + std::to_string(port));
+    EXPECT_EQ(json_field(*fields, "upstream_status"), "200");
+    EXPECT_EQ(json_field(*fields, "upstream_response_length"), "2");
+    EXPECT_EQ(json_field(*fields, "server_name"), "orders");
+
+    // The Java ledger is untouched by the JSON one: still one tab-separated line
+    // per attempt, with the same upstream status in its own column.
+    EXPECT_NE(java_lines.front().find("[INFO ploto.ACCESS_LOG] - -"), std::string::npos);
+    EXPECT_EQ(std::count(java_lines.front().begin(), java_lines.front().end(), '\t'), 19);
+    EXPECT_NE(java_lines.front().find("\t200\t"), std::string::npos) << java_lines.front();
 }
 
 } // namespace

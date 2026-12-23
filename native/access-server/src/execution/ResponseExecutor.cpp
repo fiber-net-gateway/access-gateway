@@ -67,7 +67,8 @@ async::Task<Result<void>> send_response(http::HttpExchange &exchange, const Prep
 async::Task<common::IoResult<BodyDiscardStatus>> discard_request_body(http::HttpExchange &exchange,
                                                                       PrefetchedRequestBody *prefetched_body,
                                                                       std::size_t max_request_body_size,
-                                                                      std::chrono::milliseconds timeout) noexcept {
+                                                                      std::chrono::milliseconds timeout,
+                                                                      AccessRequestTelemetry &telemetry) noexcept {
     const http::HttpBodySpec body_spec = exchange.request_body_spec();
     if (max_request_body_size != 0 && body_spec.is_content_length() &&
         body_spec.content_length() > max_request_body_size) {
@@ -82,6 +83,10 @@ async::Task<common::IoResult<BodyDiscardStatus>> discard_request_body(http::Http
             co_return std::unexpected(chunk.error());
         }
         const std::size_t bytes = chunk->readable_bytes();
+        // Bytes read through the prefetched-body cache are counted there.
+        if (prefetched_body == nullptr) {
+            telemetry.record_request_body_read(bytes);
+        }
         if (max_request_body_size != 0 &&
             (consumed > max_request_body_size || bytes > max_request_body_size - consumed)) {
             co_return BodyDiscardStatus::TooLarge;
@@ -99,8 +104,8 @@ async::Task<Result<void>> ResponseExecutor::execute(http::HttpExchange &exchange
                                                     AccessRequestTelemetry &telemetry, TemplateEvaluator evaluator,
                                                     std::size_t max_request_body_size,
                                                     PrefetchedRequestBody *prefetched_body) const noexcept {
-    auto discard_result =
-            co_await discard_request_body(exchange, prefetched_body, max_request_body_size, options_.body_timeout);
+    auto discard_result = co_await discard_request_body(exchange, prefetched_body, max_request_body_size,
+                                                        options_.body_timeout, telemetry);
     if (!discard_result) {
         co_return std::unexpected(Err::from_error(discard_result.error()));
     }

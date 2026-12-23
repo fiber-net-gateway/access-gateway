@@ -51,6 +51,7 @@ constexpr std::size_t kMaxNetworkEntryBytes = 64;
 // Java AsyncAccessLogWriter's log-directory default.
 constexpr std::string_view kDefaultAccessLogDirectory = "/data/logs/ploto-server";
 constexpr std::string_view kAccessLogDirectory = "ACCESS_SERVER_ACCESS_LOG_DIR";
+constexpr std::string_view kJsonAccessLogEnabled = "ACCESS_SERVER_JSON_ACCESS_LOG_ENABLED";
 constexpr std::string_view kUpstreamTlsMode = "ACCESS_SERVER_UPSTREAM_TLS_MODE";
 constexpr std::string_view kUpstreamTlsCaFile = "ACCESS_SERVER_UPSTREAM_TLS_CA_FILE";
 constexpr std::string_view kUpstreamConnectTimeout = "ACCESS_SERVER_UPSTREAM_CONNECT_TIMEOUT_MILLIS";
@@ -398,14 +399,14 @@ AccessServerConfig::AccessServerConfig(
         std::size_t default_max_request_body_size, std::size_t default_max_response_body_size, bool test_mode,
         bool edge_function_fail_close, std::size_t edge_function_body_prefix_bytes,
         ClientMetadataResolverOptions client_metadata_options, std::string network_entry,
-        std::string access_log_directory, UpstreamTlsClientPolicy upstream_tls_client_policy,
-        std::chrono::milliseconds upstream_connect_timeout, ProxyHappyEyeballsPolicy happy_eyeballs_policy,
-        AccessDnsMode dns_mode, std::string dns_resolver_config_path, dns::DnsNameserverList dns_override_nameservers,
-        std::optional<cat::CatClientConfig> cat_config, AccessConfigProvider config_provider, std::string config_dir,
-        std::chrono::milliseconds config_poll_interval, std::optional<nacos::NacosClientConfig> nacos_config,
-        AccessConfigWatcherOptions watcher_options, GrayConfigWatcherOptions gray_watcher_options,
-        TempClusterConfigWatcherOptions temp_cluster_watcher_options, bool edge_functions_enabled,
-        EdgeFunctionsWatcherOptions edge_functions_watcher_options,
+        std::string access_log_directory, bool json_access_log_enabled,
+        UpstreamTlsClientPolicy upstream_tls_client_policy, std::chrono::milliseconds upstream_connect_timeout,
+        ProxyHappyEyeballsPolicy happy_eyeballs_policy, AccessDnsMode dns_mode, std::string dns_resolver_config_path,
+        dns::DnsNameserverList dns_override_nameservers, std::optional<cat::CatClientConfig> cat_config,
+        AccessConfigProvider config_provider, std::string config_dir, std::chrono::milliseconds config_poll_interval,
+        std::optional<nacos::NacosClientConfig> nacos_config, AccessConfigWatcherOptions watcher_options,
+        GrayConfigWatcherOptions gray_watcher_options, TempClusterConfigWatcherOptions temp_cluster_watcher_options,
+        bool edge_functions_enabled, EdgeFunctionsWatcherOptions edge_functions_watcher_options,
         TlsCertificateWatcherOptions tls_certificate_watcher_options,
         AccessServiceDiscoveryOptions service_discovery_options,
         AccessInstanceRegistrationOptions instance_registration_options,
@@ -420,7 +421,7 @@ AccessServerConfig::AccessServerConfig(
     edge_function_fail_close_(edge_function_fail_close),
     edge_function_body_prefix_bytes_(edge_function_body_prefix_bytes),
     client_metadata_options_(std::move(client_metadata_options)), network_entry_(std::move(network_entry)),
-    access_log_directory_(std::move(access_log_directory)),
+    access_log_directory_(std::move(access_log_directory)), json_access_log_enabled_(json_access_log_enabled),
     upstream_tls_client_policy_(std::move(upstream_tls_client_policy)),
     upstream_connect_timeout_(upstream_connect_timeout), happy_eyeballs_policy_(happy_eyeballs_policy),
     dns_mode_(dns_mode), dns_resolver_config_path_(std::move(dns_resolver_config_path)),
@@ -480,6 +481,7 @@ AccessServerConfig::load_from_string(std::string_view input) {
     ClientMetadataResolverOptions client_metadata_options;
     std::string network_entry;
     std::string access_log_directory{kDefaultAccessLogDirectory};
+    bool json_access_log_enabled = false;
     UpstreamTlsClientPolicy upstream_tls_client_policy;
     std::uint64_t upstream_connect_timeout_millis = 3000;
     std::uint64_t happy_eyeballs_delay_millis = 250;
@@ -654,6 +656,11 @@ AccessServerConfig::load_from_string(std::string_view input) {
                                              "expected a directory path"));
             }
             access_log_directory = entry.value;
+        } else if (entry.key == kJsonAccessLogEnabled) {
+            if (!parse_boolean(value, json_access_log_enabled)) {
+                return std::unexpected(error(AccessServerConfigErrorCode::InvalidValue, entry.line, entry.key,
+                                             "expected true or false"));
+            }
         } else if (entry.key == kUpstreamTlsMode) {
             if (value == "legacy_insecure") {
                 upstream_tls_client_policy.verification = UpstreamTlsVerificationMode::LegacyInsecure;
@@ -1038,12 +1045,13 @@ AccessServerConfig::load_from_string(std::string_view input) {
             metrics_address, std::move(activation_endpoint_options), std::chrono::milliseconds(timeout_millis),
             max_request_body, max_response_body, test_mode, edge_function_fail_close, edge_function_body_prefix_bytes,
             std::move(client_metadata_options), std::move(network_entry), std::move(access_log_directory),
-            std::move(upstream_tls_client_policy), std::chrono::milliseconds(upstream_connect_timeout_millis),
-            happy_eyeballs_policy, dns_mode, std::move(dns_resolver_config_path), std::move(dns_override_nameservers),
-            std::move(cat_config), config_provider, std::move(config_dir),
-            std::chrono::milliseconds(config_poll_interval_millis), std::move(nacos_config), std::move(watcher_options),
-            std::move(gray_options), std::move(temp_cluster_options), edge_functions_enabled,
-            std::move(edge_functions_options), std::move(tls_certificate_options), std::move(service_discovery_options),
+            json_access_log_enabled, std::move(upstream_tls_client_policy),
+            std::chrono::milliseconds(upstream_connect_timeout_millis), happy_eyeballs_policy, dns_mode,
+            std::move(dns_resolver_config_path), std::move(dns_override_nameservers), std::move(cat_config),
+            config_provider, std::move(config_dir), std::chrono::milliseconds(config_poll_interval_millis),
+            std::move(nacos_config), std::move(watcher_options), std::move(gray_options),
+            std::move(temp_cluster_options), edge_functions_enabled, std::move(edge_functions_options),
+            std::move(tls_certificate_options), std::move(service_discovery_options),
             std::move(instance_registration_options), selected_registration_listener);
 }
 

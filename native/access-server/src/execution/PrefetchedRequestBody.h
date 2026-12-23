@@ -73,6 +73,10 @@ public:
     [[nodiscard]] std::size_t prefetched_bytes() const noexcept { return prefetched_bytes_; }
     [[nodiscard]] bool truncated() const noexcept { return truncated_; }
     [[nodiscard]] bool continue_sent() const noexcept { return continue_sent_; }
+    // Body bytes this cache read from the exchange itself: the $req.body prefix and every
+    // read that fell through to exchange.read_body(). Replayed prefix bytes are not counted
+    // again, so a consumer that reads through this object reports each byte once.
+    [[nodiscard]] std::size_t exchange_read_bytes() const noexcept { return exchange_read_bytes_; }
     [[nodiscard]] std::string_view prefix_view() const noexcept {
         return prefix_buf_.readable() > 0
                        ? std::string_view{reinterpret_cast<const char *>(prefix_buf_.readable_data()),
@@ -96,6 +100,7 @@ private:
     mem::IoBufChain buffer_;
     mem::IoBuf prefix_buf_;
     std::size_t prefetched_bytes_ = 0;
+    std::size_t exchange_read_bytes_ = 0;
     bool prefetched_ = false;
     bool has_buffered_data_ = false;
     bool truncated_ = false;

@@ -751,6 +751,28 @@ TEST(AccessServerConfigTest, EmptyAccessLogDirectoryDisablesFileLogging) {
     EXPECT_TRUE(config->access_log_directory().empty());
 }
 
+TEST(AccessServerConfigTest, JsonAccessLogIsOffUntilTheSwitchAsksForIt) {
+    auto defaults = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n");
+    ASSERT_TRUE(defaults) << defaults.error().detail;
+    EXPECT_FALSE(defaults->json_access_log_enabled());
+
+    auto enabled = AccessServerConfig::load_from_string(
+            "NACOS_SERVER_ADDRESSES=127.0.0.1\nACCESS_SERVER_JSON_ACCESS_LOG_ENABLED=true\n");
+    ASSERT_TRUE(enabled) << enabled.error().detail;
+    EXPECT_TRUE(enabled->json_access_log_enabled());
+
+    auto disabled = AccessServerConfig::load_from_string(
+            "NACOS_SERVER_ADDRESSES=127.0.0.1\nACCESS_SERVER_JSON_ACCESS_LOG_ENABLED=false\n");
+    ASSERT_TRUE(disabled) << disabled.error().detail;
+    EXPECT_FALSE(disabled->json_access_log_enabled());
+
+    auto rejected = AccessServerConfig::load_from_string(
+            "NACOS_SERVER_ADDRESSES=127.0.0.1\nACCESS_SERVER_JSON_ACCESS_LOG_ENABLED=yes\n");
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, AccessServerConfigErrorCode::InvalidValue);
+    EXPECT_EQ(rejected.error().key, "ACCESS_SERVER_JSON_ACCESS_LOG_ENABLED");
+}
+
 TEST(AccessServerConfigTest, LoadsLegacyClientMetadataModeAndRejectsUnsafeProxyConfiguration) {
     auto legacy = AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
                                                        "ACCESS_SERVER_CLIENT_METADATA_MODE=legacy_headers\n");

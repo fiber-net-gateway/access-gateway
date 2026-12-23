@@ -1,5 +1,7 @@
 #include "RequestObservability.h"
 
+#include "AccessJsonLog.h"
+#include "AccessLogChannel.h"
 #include "ScriptExecutionContext.h"
 #include "TracePropagation.h"
 
@@ -77,12 +79,14 @@ cat::MessageTraceContext read_trace_context(const http::HttpHeaders &headers) no
 
 RequestObservability::RequestObservability(http::HttpExchange &exchange, AccessServerMetrics::Worker *metrics,
                                            cat::CatClient *cat_client, const ClientMetadata &client_metadata,
-                                           TracePropagation &trace) noexcept :
+                                           TracePropagation &trace, const AccessJsonLogInbound *json_inbound) noexcept :
     metrics_(metrics), started_(event::EventLoop::current().now()) {
     if (metrics_) {
         metrics_->request_started();
     }
     trace.initialize(exchange);
+    // Before any script runs: the request head and URI are still what the client sent.
+    json_log_.capture(exchange, json_inbound);
     if (!cat_client) {
         return;
     }
@@ -181,6 +185,28 @@ void RequestObservability::finish(http::HttpExchange &exchange) noexcept {
     if (root_.valid()) {
         const bool success = !execution_failed_ && response.completed && response.terminal_error == common::IoErr::None;
         (void) root_.complete(success ? cat::status::Success : cat::status::Error);
+    }
+    // Last, once every fact of the request is known.
+    write_json_access_log(exchange, std::chrono::duration_cast<std::chrono::milliseconds>(finished - started_).count());
+}
+
+void RequestObservability::write_json_access_log(const http::HttpExchange &exchange,
+                                                 std::int64_t request_millis) noexcept {
+    if (!json_log_.enabled()) {
+        return;
+    }
+    AccessLogChannel *const channel = access_log_channel();
+    if (channel == nullptr) {
+        return;
+    }
+    try {
+        AccessJsonLogRecord record = json_log_.build_record(exchange, request_millis);
+        record.utc_offset_minutes = channel->utc_offset_minutes();
+        std::string line;
+        encode_access_json_log_line(record, line);
+        channel->submit_json(std::move(line));
+    } catch (...) {
+        // Logging must never fail a request.
     }
 }
 
@@ -329,6 +355,7 @@ void RequestObservability::record_request_body_transfer(std::uint64_t downstream
 
 void RequestObservability::record_response_body_upstream(std::uint64_t bytes) noexcept {
     response_body_upstream_bytes_ += bytes;
+    json_log_.add_upstream_response_body_bytes(bytes);
 }
 
 void RequestObservability::record_provider_body_transfer(const ProxyUpstreamEndpoint &endpoint,
@@ -386,16 +413,22 @@ void RequestObservability::record_edge_function_body_buffered(std::uint64_t byte
 
 void RequestObservability::record_response_compression_bytes(std::uint64_t raw_bytes,
                                                              std::uint64_t compressed_bytes) noexcept {
+    json_log_.record_compression(raw_bytes, compressed_bytes);
     if (metrics_ != nullptr) {
         metrics_->response_compression_bytes(AccessCompressionStream::Raw, raw_bytes);
         metrics_->response_compression_bytes(AccessCompressionStream::Compressed, compressed_bytes);
     }
 }
 
+void RequestObservability::record_upstream_selection(const ProxyUpstreamEndpoint &endpoint) noexcept {
+    json_log_.select_upstream(*endpoint.connection_key, endpoint.host_header);
+}
+
 void RequestObservability::set_project(ScriptExecutionContext &execution, std::string_view project,
                                        std::string_view effective_host, std::string_view context_cluster,
                                        std::string_view host_pattern) noexcept {
     project_ = execution.copy_to_request_pool(project);
+    json_log_.set_project(project);
     // The configured pattern outlives the request only as long as the pinned
     // snapshot; copy it with the other request-scoped route fields.
     host_pattern_ = execution.copy_to_request_pool(host_pattern);

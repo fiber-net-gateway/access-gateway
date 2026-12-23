@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -84,8 +85,8 @@ constexpr AccessProcessLoggingNames kTestNames{
 };
 
 // None of these cases initializes the process-global LoggerManager: only the
-// ProxyExecutorTest access-log case may do that, and it drives this same
-// builder to prove the ledger reaches access.log.
+// ProxyExecutorTest access-log cases may do that, and they drive this same
+// builder to prove the ledgers reach access.log and access-json.log.
 
 TEST(AccessProcessLoggingTest, EmptyDirectoryDisablesTheAccessAppender) {
     auto logging = make_access_process_logging_config(kTestNames, "");
@@ -135,6 +136,60 @@ TEST(AccessProcessLoggingTest, TrailingSlashDoesNotChangeTheLedgerPath) {
     // Exactly one ledger exists in the directory: no "<directory>//access.log"
     // sibling is created for the slash-terminated form.
     EXPECT_EQ(guard.entries(), (std::vector<std::string>{"access.log"}));
+}
+
+constexpr AccessProcessLoggingNames kJsonNames{
+        .console_appender = "access_process_logging_test_stderr",
+        .access_appender = "access_process_logging_test_access_log",
+        .json_access_appender = "access_process_logging_test_access_json_log",
+};
+
+TEST(AccessProcessLoggingTest, JsonLedgerIsAbsentUntilRequested) {
+    AccessLoggingDirectoryGuard guard;
+    ASSERT_TRUE(guard.created());
+
+    auto logging = make_access_process_logging_config(kJsonNames, guard.directory());
+    ASSERT_TRUE(logging) << logging.error().message;
+    EXPECT_NE(logging->access_appender, fiber::log::kInvalidAppenderId);
+    EXPECT_EQ(logging->json_access_appender, fiber::log::kInvalidAppenderId);
+    EXPECT_EQ(guard.entries(), (std::vector<std::string>{"access.log"}));
+}
+
+TEST(AccessProcessLoggingTest, RequestedJsonLedgerWritesAccessJsonLogInTheSameDirectory) {
+    AccessLoggingDirectoryGuard guard;
+    ASSERT_TRUE(guard.created());
+
+    auto logging = make_access_process_logging_config(kJsonNames, guard.directory() + "/", /*json_access_log=*/true);
+    ASSERT_TRUE(logging) << logging.error().message;
+    EXPECT_NE(logging->access_appender, fiber::log::kInvalidAppenderId);
+    EXPECT_NE(logging->json_access_appender, fiber::log::kInvalidAppenderId);
+    EXPECT_NE(logging->json_access_appender, logging->access_appender);
+    std::vector<std::string> entries = guard.entries();
+    std::sort(entries.begin(), entries.end());
+    EXPECT_EQ(entries, (std::vector<std::string>{"access-json.log", "access.log"}));
+}
+
+TEST(AccessProcessLoggingTest, EmptyDirectoryDisablesTheJsonLedgerToo) {
+    auto logging = make_access_process_logging_config(kJsonNames, "", /*json_access_log=*/true);
+    ASSERT_TRUE(logging) << logging.error().message;
+    EXPECT_NE(logging->primary_appender, fiber::log::kInvalidAppenderId);
+    EXPECT_EQ(logging->access_appender, fiber::log::kInvalidAppenderId);
+    EXPECT_EQ(logging->json_access_appender, fiber::log::kInvalidAppenderId);
+}
+
+TEST(AccessProcessLoggingTest, UnwritableJsonLedgerCostsOnlyTheJsonLines) {
+    AccessLoggingDirectoryGuard guard;
+    ASSERT_TRUE(guard.created());
+    // The probe opens the ledger for appending, which a directory refuses.
+    const std::string blocked = guard.directory() + "/access-json.log";
+    ASSERT_EQ(::mkdir(blocked.c_str(), 0755), 0);
+
+    auto logging = make_access_process_logging_config(kJsonNames, guard.directory(), /*json_access_log=*/true);
+    ASSERT_TRUE(logging) << logging.error().message;
+    EXPECT_NE(logging->access_appender, fiber::log::kInvalidAppenderId);
+    EXPECT_EQ(logging->json_access_appender, fiber::log::kInvalidAppenderId);
+    EXPECT_TRUE(regular_file_exists(guard.directory() + "/access.log"));
+    ASSERT_EQ(::rmdir(blocked.c_str()), 0);
 }
 
 } // namespace

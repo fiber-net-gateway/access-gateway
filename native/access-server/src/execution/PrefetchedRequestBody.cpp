@@ -155,6 +155,7 @@ PrefetchedRequestBody::prefetch_prefix(std::size_t max_prefix_bytes, std::chrono
         }
         has_buffered_data_ = true;
         buffered += chunk_bytes;
+        exchange_read_bytes_ += chunk_bytes;
         if (complete) {
             break;
         }
@@ -201,7 +202,11 @@ PrefetchedRequestBody::read_body(std::size_t max_bytes, std::chrono::millisecond
     if (prefetch_error_ != common::IoErr::None) {
         co_return std::unexpected(prefetch_error_);
     }
-    co_return co_await exchange_->read_body(max_bytes, timeout);
+    auto body = co_await exchange_->read_body(max_bytes, timeout);
+    if (body) {
+        exchange_read_bytes_ += body->readable_bytes();
+    }
+    co_return body;
 }
 
 async::Task<common::IoResult<void>> PrefetchedRequestBody::discard_body(std::chrono::milliseconds timeout) noexcept {
