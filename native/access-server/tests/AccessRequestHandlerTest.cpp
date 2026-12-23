@@ -1083,11 +1083,12 @@ TEST(AccessRequestHandlerTest, ExposesNormalizedReqHostToRouteScripts) {
     RouteConfigStore store(scripts.compiler_adapter());
     publish(store, project({}, {std::move(canonical), std::move(fallback)}));
 
-    const auto body_for = [&](std::string_view host, AccessRequestHandlerOptions options = {}) {
+    // Returns the body by value: a view would dangle once run_request's response is gone.
+    const auto body_for = [&](std::string_view host, AccessRequestHandlerOptions options = {}) -> std::string {
         std::string request = "GET /host HTTP/1.1\r\nHost: ";
         request.append(host);
         request.append("\r\nConnection: close\r\n\r\n");
-        return response_body(run_request(store, std::move(request), scripts.request_adapter(), options));
+        return std::string(response_body(run_request(store, std::move(request), scripts.request_adapter(), options)));
     };
 
     EXPECT_EQ(body_for("api.example.com"), "req=api.example.com;raw=api.example.com");
@@ -1117,11 +1118,12 @@ TEST(AccessRequestHandlerTest, KeepsJavaHostValidationWhenReqHostIsRejected) {
     RouteConfigStore store(scripts.compiler_adapter());
     publish(store, std::move(config));
 
-    const auto body_for = [&](std::string_view host) {
+    // Returns the body by value: a view would dangle once run_request's response is gone.
+    const auto body_for = [&](std::string_view host) -> std::string {
         std::string request = "GET /host HTTP/1.1\r\nHost: ";
         request.append(host);
         request.append("\r\nConnection: close\r\n\r\n");
-        return response_body(run_request(store, std::move(request), scripts.request_adapter()));
+        return std::string(response_body(run_request(store, std::move(request), scripts.request_adapter())));
     };
 
     EXPECT_EQ(body_for("api.example.com:abc"), "fallback req=;raw=api.example.com:abc");
@@ -1381,12 +1383,13 @@ return;
     publish(store, project({}, {std::move(describe), std::move(secure_route), std::move(plain_route),
                                 std::move(tls13_route), std::move(details)}));
 
-    const auto body_for = [&](bool connection_secure, std::string_view path) {
+    // Returns the body by value: a view would dangle once run_request's response is gone.
+    const auto body_for = [&](bool connection_secure, std::string_view path) -> std::string {
         std::string request = "GET ";
         request.append(path);
         request.append(" HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n");
-        return response_body(run_request(store, std::move(request), scripts.request_adapter(), {}, {},
-                                         ClientMetadataResolverOptions{}, connection_secure));
+        return std::string(response_body(run_request(store, std::move(request), scripts.request_adapter(), {}, {},
+                                                     ClientMetadataResolverOptions{}, connection_secure)));
     };
 
     EXPECT_EQ(body_for(false, "/describe"),
