@@ -3,6 +3,7 @@
 
 #include "../config/AccessConfigLimits.h"
 #include "ProjectRouteSnapshot.h"
+#include "ProxyAddressSelector.h"
 
 #include <expected>
 #include <optional>
@@ -38,7 +39,8 @@ public:
 
     // A missing/empty host map is the Java watcher unload signal and returns
     // std::nullopt without compiling routes.
-    [[nodiscard]] ProjectSnapshotResult compile(std::string_view project, const ProjectConfig &config) const;
+    [[nodiscard]] ProjectSnapshotResult compile(std::string_view project, const ProjectConfig &config,
+                                                AccessUpstreamSwrr::Options static_upstream_options = {}) const;
 
 private:
     ScriptCompilerAdapter script_compiler_;

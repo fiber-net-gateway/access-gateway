@@ -143,7 +143,7 @@ RouteConfigStore::RouteConfigStore(event::EventLoopGroup &workers, ScriptCompile
 RouteConfigStore::RouteConfigStore(ScriptCompilerAdapter script_compiler, AccessServiceDiscovery &service_discovery,
                                    AccessServiceDiscoveryOptions discovery_options,
                                    AccessDiscoveryMetricsObserver metrics_observer) :
-    project_compiler_(script_compiler),
+    project_compiler_(script_compiler), static_upstream_options_(discovery_options.swrr_options),
     service_selector_factory_(service_discovery, std::move(discovery_options), metrics_observer),
     selector_factory_(service_selector_factory_.adapter()) {}
 
@@ -151,7 +151,7 @@ RouteConfigStore::RouteConfigStore(event::EventLoopGroup &workers, ScriptCompile
                                    AccessServiceDiscovery &service_discovery,
                                    AccessServiceDiscoveryOptions discovery_options,
                                    AccessDiscoveryMetricsObserver metrics_observer) :
-    project_compiler_(script_compiler),
+    project_compiler_(script_compiler), static_upstream_options_(discovery_options.swrr_options),
     service_selector_factory_(service_discovery, std::move(discovery_options), metrics_observer),
     selector_factory_(service_selector_factory_.adapter()), publisher_(workers) {}
 
@@ -166,7 +166,7 @@ PreparedProjectUpdateOutcome RouteConfigStore::prepare(std::string_view project,
         return PreparedProjectUpdate(ConfigUpdateStatus::VersionUnchanged, std::string(project), config->version, {});
     }
 
-    auto compiled = project_compiler_.compile(project, *config);
+    auto compiled = project_compiler_.compile(project, *config, static_upstream_options_);
     if (!compiled) {
         return std::unexpected(std::move(compiled.error()));
     }

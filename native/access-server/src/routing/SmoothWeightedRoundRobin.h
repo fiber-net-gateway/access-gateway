@@ -15,6 +15,9 @@
 
 namespace fiber::access_server {
 
+inline constexpr std::size_t kDefaultUpstreamCircuitMaxFails = 25;
+inline constexpr std::chrono::milliseconds kDefaultUpstreamCircuitFailTimeout = std::chrono::seconds(30);
+
 enum class SwrrSelectError : std::uint8_t {
     NoConfiguredInstance,
     NoAvailableInstance,
@@ -40,8 +43,8 @@ public:
     };
 
     struct Options {
-        std::size_t max_fails = 25;
-        std::chrono::milliseconds fail_timeout = std::chrono::seconds(30);
+        std::size_t max_fails = 0;
+        std::chrono::milliseconds fail_timeout = kDefaultUpstreamCircuitFailTimeout;
         std::int64_t weight_precision = 1000;
         std::int64_t max_normalized_weight = 1'000'000;
         std::int64_t max_total_weight = 1'000'000'000;

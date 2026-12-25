@@ -387,6 +387,35 @@ TEST(AccessServiceStateTest, SelectsWhileOwnerPublishesChangingDirectories) {
     state.retire(fiber::nacos::ServiceRetireReason::Released);
 }
 
+TEST(AccessServiceStateTest, DisablesEndpointCircuitByDefaultWithoutAllocatingCircuit) {
+    fiber::event::EventLoopGroup workers(1);
+    fiber::access_server::AccessServiceState state;
+    state.initialize({}, "sh", {}, &workers);
+    state.update(*service_snapshot("initial", {service_instance("10.0.0.1")}));
+    workers.start();
+
+    std::promise<bool> completed_promise;
+    auto completed = completed_promise.get_future();
+    fiber::async::spawn(workers.at(0), [&]() -> fiber::async::DetachedTask {
+        bool ok = true;
+        for (std::size_t attempt = 0; attempt < 30; ++attempt) {
+            auto selected = state.select("default", {});
+            if (!selected || selected->instance().circuit() != nullptr) {
+                ok = false;
+                break;
+            }
+            selected->report(false);
+        }
+        completed_promise.set_value(ok);
+        co_return;
+    });
+    EXPECT_TRUE(completed.get());
+
+    workers.stop();
+    workers.join();
+    state.retire(fiber::nacos::ServiceRetireReason::Released);
+}
+
 TEST(AccessServiceStateTest, SharesCircuitStateAcrossWorkerShardsAndUpdates) {
     fiber::event::EventLoopGroup workers(2);
     fiber::access_server::AccessServiceState state;

@@ -55,6 +55,10 @@ constexpr std::string_view kJsonAccessLogEnabled = "ACCESS_SERVER_JSON_ACCESS_LO
 constexpr std::string_view kUpstreamTlsMode = "ACCESS_SERVER_UPSTREAM_TLS_MODE";
 constexpr std::string_view kUpstreamTlsCaFile = "ACCESS_SERVER_UPSTREAM_TLS_CA_FILE";
 constexpr std::string_view kUpstreamConnectTimeout = "ACCESS_SERVER_UPSTREAM_CONNECT_TIMEOUT_MILLIS";
+constexpr std::string_view kUpstreamCircuitBreakerEnabled = "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_ENABLED";
+constexpr std::string_view kUpstreamCircuitBreakerMaxFails = "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_MAX_FAILS";
+constexpr std::string_view kUpstreamCircuitBreakerFailTimeout =
+        "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_FAIL_TIMEOUT_MILLIS";
 constexpr std::string_view kHappyEyeballsEnabled = "ACCESS_SERVER_HAPPY_EYEBALLS_ENABLED";
 constexpr std::string_view kHappyEyeballsDelay = "ACCESS_SERVER_HAPPY_EYEBALLS_DELAY_MILLIS";
 constexpr std::string_view kHappyEyeballsMaxConcurrent = "ACCESS_SERVER_HAPPY_EYEBALLS_MAX_CONCURRENT_ATTEMPTS";
@@ -98,6 +102,10 @@ constexpr std::uint64_t kMinConfigPollIntervalMillis = 100;
 constexpr std::uint64_t kMaxConfigPollIntervalMillis = 3600000;
 constexpr std::uint64_t kMinUpstreamConnectTimeoutMillis = 10;
 constexpr std::uint64_t kMaxUpstreamConnectTimeoutMillis = 60000;
+constexpr std::size_t kMinUpstreamCircuitBreakerMaxFails = 1;
+constexpr std::size_t kMaxUpstreamCircuitBreakerMaxFails = 100000;
+constexpr std::uint64_t kMinUpstreamCircuitBreakerFailTimeoutMillis = 100;
+constexpr std::uint64_t kMaxUpstreamCircuitBreakerFailTimeoutMillis = 3600000;
 constexpr std::uint64_t kMaxHappyEyeballsDelayMillis = 2000;
 constexpr std::size_t kMinActivationTokenBytes = 32;
 constexpr std::size_t kMaxActivationTokenBytes = 512;
@@ -484,6 +492,12 @@ AccessServerConfig::load_from_string(std::string_view input) {
     bool json_access_log_enabled = false;
     UpstreamTlsClientPolicy upstream_tls_client_policy;
     std::uint64_t upstream_connect_timeout_millis = 3000;
+    bool upstream_circuit_breaker_enabled = false;
+    std::size_t upstream_circuit_breaker_max_fails = kDefaultUpstreamCircuitMaxFails;
+    std::uint64_t upstream_circuit_breaker_fail_timeout_millis =
+            static_cast<std::uint64_t>(kDefaultUpstreamCircuitFailTimeout.count());
+    bool upstream_circuit_breaker_max_fails_present = false;
+    bool upstream_circuit_breaker_fail_timeout_present = false;
     std::uint64_t happy_eyeballs_delay_millis = 250;
     ProxyHappyEyeballsPolicy happy_eyeballs_policy;
     AccessDnsMode dns_mode = AccessDnsMode::System;
@@ -685,6 +699,27 @@ AccessServerConfig::load_from_string(std::string_view input) {
                 return std::unexpected(error(AccessServerConfigErrorCode::InvalidValue, entry.line, entry.key,
                                              "expected milliseconds in range 10..60000"));
             }
+        } else if (entry.key == kUpstreamCircuitBreakerEnabled) {
+            if (!parse_boolean(value, upstream_circuit_breaker_enabled)) {
+                return std::unexpected(error(AccessServerConfigErrorCode::InvalidValue, entry.line, entry.key,
+                                             "expected true or false"));
+            }
+        } else if (entry.key == kUpstreamCircuitBreakerMaxFails) {
+            if (!parse_unsigned(value, upstream_circuit_breaker_max_fails) ||
+                upstream_circuit_breaker_max_fails < kMinUpstreamCircuitBreakerMaxFails ||
+                upstream_circuit_breaker_max_fails > kMaxUpstreamCircuitBreakerMaxFails) {
+                return std::unexpected(error(AccessServerConfigErrorCode::InvalidValue, entry.line, entry.key,
+                                             "expected a failure count in range 1..100000"));
+            }
+            upstream_circuit_breaker_max_fails_present = true;
+        } else if (entry.key == kUpstreamCircuitBreakerFailTimeout) {
+            if (!parse_unsigned(value, upstream_circuit_breaker_fail_timeout_millis) ||
+                upstream_circuit_breaker_fail_timeout_millis < kMinUpstreamCircuitBreakerFailTimeoutMillis ||
+                upstream_circuit_breaker_fail_timeout_millis > kMaxUpstreamCircuitBreakerFailTimeoutMillis) {
+                return std::unexpected(error(AccessServerConfigErrorCode::InvalidValue, entry.line, entry.key,
+                                             "expected milliseconds in range 100..3600000"));
+            }
+            upstream_circuit_breaker_fail_timeout_present = true;
         } else if (entry.key == kHappyEyeballsEnabled) {
             if (!parse_boolean(value, happy_eyeballs_policy.enabled)) {
                 return std::unexpected(error(AccessServerConfigErrorCode::InvalidValue, entry.line, entry.key,
@@ -959,6 +994,25 @@ AccessServerConfig::load_from_string(std::string_view input) {
                                      "Happy Eyeballs delay must not exceed the total connect timeout"));
     }
     happy_eyeballs_policy.connection_attempt_delay = std::chrono::milliseconds(happy_eyeballs_delay_millis);
+    if (upstream_circuit_breaker_enabled) {
+        service_discovery_options.swrr_options.max_fails = upstream_circuit_breaker_max_fails;
+        service_discovery_options.swrr_options.fail_timeout =
+                std::chrono::milliseconds(upstream_circuit_breaker_fail_timeout_millis);
+    } else {
+        if (upstream_circuit_breaker_max_fails_present) {
+            return std::unexpected(error(AccessServerConfigErrorCode::InvalidValue, 0, kUpstreamCircuitBreakerMaxFails,
+                                         "upstream circuit-breaker max fails is only valid when "
+                                         "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_ENABLED=true"));
+        }
+        if (upstream_circuit_breaker_fail_timeout_present) {
+            return std::unexpected(error(AccessServerConfigErrorCode::InvalidValue, 0,
+                                         kUpstreamCircuitBreakerFailTimeout,
+                                         "upstream circuit-breaker fail timeout is only valid when "
+                                         "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_ENABLED=true"));
+        }
+        service_discovery_options.swrr_options.max_fails = 0;
+        service_discovery_options.swrr_options.fail_timeout = kDefaultUpstreamCircuitFailTimeout;
+    }
     if (dns_mode == AccessDnsMode::System && dns_servers_present) {
         return std::unexpected(error(AccessServerConfigErrorCode::InvalidValue, 0, kDnsServers,
                                      "DNS server overrides require ACCESS_SERVER_DNS_MODE=override"));

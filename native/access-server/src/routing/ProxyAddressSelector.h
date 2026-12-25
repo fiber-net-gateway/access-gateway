@@ -158,7 +158,8 @@ struct ProxyClusterFallback {
 };
 
 [[nodiscard]] std::shared_ptr<ProxyAddressSelector>
-make_static_proxy_address_selector(std::vector<AccessUpstreamInstance> addresses, std::string app = {});
+make_static_proxy_address_selector(std::vector<AccessUpstreamInstance> addresses, std::string app = {},
+                                   AccessUpstreamSwrr::Options swrr_options = {});
 
 [[nodiscard]] std::shared_ptr<ProxyAddressSelector> make_unavailable_service_address_selector(std::string service,
                                                                                               std::string cluster);

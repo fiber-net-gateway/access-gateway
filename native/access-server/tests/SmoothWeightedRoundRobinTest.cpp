@@ -227,6 +227,18 @@ TEST(SmoothWeightedRoundRobinTest, TokenMappingResolvesCollisionsAcrossGeneratio
     EXPECT_EQ(unavailable.error(), SwrrSelectError::NoAvailableInstance);
 }
 
+TEST(SmoothWeightedRoundRobinTest, CircuitBreakerDisabledByDefault) {
+    TestSwrr state;
+    ASSERT_TRUE(state.update({instance(1, "10.0.0.1:8080", 1.0)}));
+    for (std::size_t attempt = 0; attempt < 30; ++attempt) {
+        auto selected = state.select({}, TestSwrr::TimePoint{});
+        ASSERT_TRUE(selected) << "attempt " << attempt;
+        EXPECT_EQ(selected->selection_token(), 1U);
+        selected->report(false, TestSwrr::TimePoint{});
+        EXPECT_FALSE(selected->pending());
+    }
+}
+
 TEST(SmoothWeightedRoundRobinTest, EmptyInstanceSetFailsClosed) {
     TestSwrr state;
     EXPECT_TRUE(state.update({}));

@@ -146,6 +146,9 @@ public:
     [[nodiscard]] const AccessServiceDiscoveryOptions &service_discovery_options() const noexcept {
         return service_discovery_options_;
     }
+    [[nodiscard]] bool upstream_circuit_breaker_enabled() const noexcept {
+        return service_discovery_options_.swrr_options.max_fails != 0;
+    }
     [[nodiscard]] const AccessInstanceRegistrationOptions &instance_registration_options() const noexcept {
         return instance_registration_options_;
     }

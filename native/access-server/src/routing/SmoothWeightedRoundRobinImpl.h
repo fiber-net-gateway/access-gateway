@@ -427,7 +427,7 @@ void SmoothWeightedRoundRobin<Instance>::complete(Selection &selection, bool suc
     }
 
     const std::shared_ptr<State> state = selection.state_.lock();
-    if (!state) {
+    if (!state || state->options.max_fails == 0) {
         selection.pending_ = false;
         return;
     }

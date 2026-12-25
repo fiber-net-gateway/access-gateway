@@ -43,6 +43,9 @@ TEST(AccessServerConfigTest, LoadsJavaServerDefaultsAndNacosSettings) {
     EXPECT_EQ(config->upstream_tls_client_policy().verification, UpstreamTlsVerificationMode::LegacyInsecure);
     EXPECT_TRUE(config->upstream_tls_client_policy().ca_file.empty());
     EXPECT_EQ(config->upstream_connect_timeout(), std::chrono::seconds(3));
+    EXPECT_FALSE(config->upstream_circuit_breaker_enabled());
+    EXPECT_EQ(config->service_discovery_options().swrr_options.max_fails, 0U);
+    EXPECT_EQ(config->service_discovery_options().swrr_options.fail_timeout, std::chrono::seconds(30));
     EXPECT_TRUE(config->happy_eyeballs_policy().enabled);
     EXPECT_EQ(config->happy_eyeballs_policy().connection_attempt_delay, std::chrono::milliseconds(250));
     EXPECT_EQ(config->happy_eyeballs_policy().max_concurrent_attempts, 2U);
@@ -946,6 +949,70 @@ TEST(AccessServerConfigTest, RejectsListenerConfigurationErrors) {
     ASSERT_FALSE(bad_bool);
     EXPECT_EQ(bad_bool.error().code, AccessServerConfigErrorCode::InvalidValue);
     EXPECT_EQ(bad_bool.error().key, "ACCESS_SERVER_PLAIN_LISTEN_ENABLED");
+}
+
+TEST(AccessServerConfigTest, LoadsUpstreamCircuitBreakerSettings) {
+    auto enabled_defaults =
+            AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                 "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_ENABLED=true\n");
+    ASSERT_TRUE(enabled_defaults) << enabled_defaults.error().detail;
+    EXPECT_TRUE(enabled_defaults->upstream_circuit_breaker_enabled());
+    EXPECT_EQ(enabled_defaults->service_discovery_options().swrr_options.max_fails, 25U);
+    EXPECT_EQ(enabled_defaults->service_discovery_options().swrr_options.fail_timeout, std::chrono::seconds(30));
+
+    auto enabled_custom =
+            AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                 "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_ENABLED=true\n"
+                                                 "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_MAX_FAILS=5\n"
+                                                 "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_FAIL_TIMEOUT_MILLIS=1500\n");
+    ASSERT_TRUE(enabled_custom) << enabled_custom.error().detail;
+    EXPECT_TRUE(enabled_custom->upstream_circuit_breaker_enabled());
+    EXPECT_EQ(enabled_custom->service_discovery_options().swrr_options.max_fails, 5U);
+    EXPECT_EQ(enabled_custom->service_discovery_options().swrr_options.fail_timeout, std::chrono::milliseconds(1500));
+
+    auto explicit_disabled =
+            AccessServerConfig::load_from_string("NACOS_SERVER_ADDRESSES=127.0.0.1\n"
+                                                 "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_ENABLED=false\n");
+    ASSERT_TRUE(explicit_disabled) << explicit_disabled.error().detail;
+    EXPECT_FALSE(explicit_disabled->upstream_circuit_breaker_enabled());
+    EXPECT_EQ(explicit_disabled->service_discovery_options().swrr_options.max_fails, 0U);
+    EXPECT_EQ(explicit_disabled->service_discovery_options().swrr_options.fail_timeout, std::chrono::seconds(30));
+}
+
+TEST(AccessServerConfigTest, RejectsInvalidUpstreamCircuitBreakerSettings) {
+    const auto expect_invalid = [](std::string_view settings, std::string_view expected_key) {
+        std::string input = "NACOS_SERVER_ADDRESSES=127.0.0.1\n";
+        input.append(settings);
+        auto config = AccessServerConfig::load_from_string(input);
+        ASSERT_FALSE(config) << settings;
+        EXPECT_EQ(config.error().code, AccessServerConfigErrorCode::InvalidValue);
+        EXPECT_EQ(config.error().key, expected_key);
+    };
+
+    expect_invalid("ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_ENABLED=yes\n",
+                   "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_ENABLED");
+    expect_invalid("ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_MAX_FAILS=5\n",
+                   "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_MAX_FAILS");
+    expect_invalid("ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_FAIL_TIMEOUT_MILLIS=5000\n",
+                   "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_FAIL_TIMEOUT_MILLIS");
+    expect_invalid("ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_ENABLED=false\n"
+                   "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_MAX_FAILS=5\n",
+                   "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_MAX_FAILS");
+    expect_invalid("ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_ENABLED=false\n"
+                   "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_FAIL_TIMEOUT_MILLIS=5000\n",
+                   "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_FAIL_TIMEOUT_MILLIS");
+    expect_invalid("ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_ENABLED=true\n"
+                   "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_MAX_FAILS=0\n",
+                   "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_MAX_FAILS");
+    expect_invalid("ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_ENABLED=true\n"
+                   "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_MAX_FAILS=100001\n",
+                   "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_MAX_FAILS");
+    expect_invalid("ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_ENABLED=true\n"
+                   "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_FAIL_TIMEOUT_MILLIS=99\n",
+                   "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_FAIL_TIMEOUT_MILLIS");
+    expect_invalid("ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_ENABLED=true\n"
+                   "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_FAIL_TIMEOUT_MILLIS=3600001\n",
+                   "ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_FAIL_TIMEOUT_MILLIS");
 }
 
 TEST(AccessServerConfigTest, RejectsLegacyListenKeysWithMigrationHint) {

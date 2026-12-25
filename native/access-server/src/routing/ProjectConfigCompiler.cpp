@@ -701,9 +701,10 @@ std::expected<std::vector<Cidr>, AccessConfigError> compile_cidr_list(const std:
     return result;
 }
 
-std::expected<CompiledRoute, AccessConfigError> compile_route(std::string_view project, const RouteConfig &source,
-                                                              std::size_t route_index, PendingRouteCompile &pending,
-                                                              ProjectCompileBudget &budget) {
+std::expected<CompiledRoute, AccessConfigError>
+compile_route(std::string_view project, const RouteConfig &source, std::size_t route_index,
+              PendingRouteCompile &pending, ProjectCompileBudget &budget,
+              const AccessUpstreamSwrr::Options &static_upstream_options) {
     if (!source.path || source.path->empty()) {
         return std::unexpected(route_error(AccessConfigErrorCode::InvalidField, route_index, "path", "path is empty"));
     }
@@ -892,7 +893,8 @@ std::expected<CompiledRoute, AccessConfigError> compile_route(std::string_view p
             app.reserve(project.size() + kStaticAppSuffix.size());
             app.append(project);
             app.append(kStaticAppSuffix);
-            proxy.address_selector = make_static_proxy_address_selector(std::move(addresses), std::move(app));
+            proxy.address_selector =
+                    make_static_proxy_address_selector(std::move(addresses), std::move(app), static_upstream_options);
         } else {
             return std::unexpected(route_error(AccessConfigErrorCode::InvalidCombination, route_index, "service",
                                                "no service or addresses"));
@@ -1051,7 +1053,8 @@ ProjectSnapshotResult compile_project_config(std::string_view project, const Pro
     return compiled;
 }
 
-ProjectSnapshotResult ProjectConfigCompiler::compile(std::string_view project, const ProjectConfig &config) const {
+ProjectSnapshotResult ProjectConfigCompiler::compile(std::string_view project, const ProjectConfig &config,
+                                                     AccessUpstreamSwrr::Options static_upstream_options) const {
     if (project.empty()) {
         return std::unexpected(project_error("project", "project name is empty"));
     }
@@ -1092,7 +1095,7 @@ ProjectSnapshotResult ProjectConfigCompiler::compile(std::string_view project, c
             return std::unexpected(route_error(AccessConfigErrorCode::InvalidField, i, {}, "route entry is null"));
         }
         PendingRouteCompile &route_pending = pending.emplace_back();
-        auto route = compile_route(project, *source, i, route_pending, budget);
+        auto route = compile_route(project, *source, i, route_pending, budget, static_upstream_options);
         if (!route) {
             return std::unexpected(std::move(route.error()));
         }

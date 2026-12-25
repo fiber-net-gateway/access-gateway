@@ -575,8 +575,10 @@ private:
     void assign_new_token(AccessEndpointDefinition &definition) noexcept {
         FIBER_ASSERT(next_selection_token_ != std::numeric_limits<std::uint64_t>::max());
         definition.endpoint.selection_token = ++next_selection_token_;
-        definition.endpoint.instance.set_circuit(
-                std::make_shared<AccessUpstreamCircuit>(options_.max_fails, options_.fail_timeout));
+        if (options_.max_fails != 0) {
+            definition.endpoint.instance.set_circuit(
+                    std::make_shared<AccessUpstreamCircuit>(options_.max_fails, options_.fail_timeout));
+        }
     }
 
     [[nodiscard]] static const Cluster *find_cluster(const ClusterDirectory &directory,

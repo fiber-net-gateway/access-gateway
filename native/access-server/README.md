@@ -250,7 +250,12 @@ unicast IPv4/IPv6 literal，端口固定为 53。两种模式均不会添加 `8.
 解析结果在进程生命周期内不可变；修改系统 resolver 文件需要滚动重启。
 
 `ACCESS_SERVER_UPSTREAM_CONNECT_TIMEOUT_MILLIS` 是一次 selected-upstream 连接的共享总期限，范围
-为 10-60000 ms。`ACCESS_SERVER_HAPPY_EYEBALLS_ENABLED=true`（默认）在 DNS 返回多个地址时调用
+为 10-60000 ms。上游 endpoint 熔断（同时作用于 NamingService `service` 路由与静态 `addresses`
+路由）默认关闭；通过 `ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_ENABLED=true` 启用，启用后可按需
+调整 `ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_MAX_FAILS`（1-100000，默认 25）和
+`ACCESS_SERVER_UPSTREAM_CIRCUIT_BREAKER_FAIL_TIMEOUT_MILLIS`（100-3600000 ms，默认 30000 ms），
+关闭状态下配置这两项参数会在启动阶段报错（与原 Java 默认开启 25 次/30s 熔断相比，此处默认显式
+关闭，需要熔断保护时请按需开启）。`ACCESS_SERVER_HAPPY_EYEBALLS_ENABLED=true`（默认）在 DNS 返回多个地址时调用
 Fiber 固定容量 connector；`ACCESS_SERVER_HAPPY_EYEBALLS_DELAY_MILLIS` 范围为 10-2000 ms 且不得
 超过总期限，`MAX_CONCURRENT_ATTEMPTS` 范围为 1-4，`FIRST_ADDRESS_FAMILY_COUNT` 范围为 1-16，
 地址族策略只能为 `v6_first` 或 `v4_first`。所有 TCP attempt 共用上述期限；首个成功者继续 TLS，

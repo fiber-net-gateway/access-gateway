@@ -60,7 +60,9 @@ ProxyAddressSelectError unavailable_error(ProxyAddressSelectErrorCode code, cons
 
 class StaticProxyAddressSelector final : public ProxyAddressSelector {
 public:
-    StaticProxyAddressSelector(std::vector<AccessUpstreamInstance> addresses, std::string app) : app_(std::move(app)) {
+    StaticProxyAddressSelector(std::vector<AccessUpstreamInstance> addresses, std::string app,
+                               AccessUpstreamSwrr::Options swrr_options) :
+        swrr_(std::move(swrr_options)), app_(std::move(app)) {
         std::vector<AccessUpstreamSwrr::WeightedInstance> weighted;
         weighted.reserve(addresses.size());
         std::uint64_t selection_token = 0;
@@ -128,8 +130,9 @@ private:
 } // namespace
 
 std::shared_ptr<ProxyAddressSelector> make_static_proxy_address_selector(std::vector<AccessUpstreamInstance> addresses,
-                                                                         std::string app) {
-    return std::make_shared<StaticProxyAddressSelector>(std::move(addresses), std::move(app));
+                                                                         std::string app,
+                                                                         AccessUpstreamSwrr::Options swrr_options) {
+    return std::make_shared<StaticProxyAddressSelector>(std::move(addresses), std::move(app), std::move(swrr_options));
 }
 
 std::shared_ptr<ProxyAddressSelector> make_unavailable_service_address_selector(std::string service,

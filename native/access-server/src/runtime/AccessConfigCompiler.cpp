@@ -34,7 +34,7 @@ CompiledProjectConfigResult AccessConfigCompiler::compile_project(std::string_vi
         script_compiler_.emplace();
     }
     const ProjectConfigCompiler compiler(script_compiler_->adapter());
-    auto compiled = compiler.compile(project, **parsed);
+    auto compiled = compiler.compile(project, **parsed, static_upstream_options_);
     if (!compiled) {
         return std::unexpected(AccessProjectCompileFailure{
                 .stage = AccessProjectCompileFailureStage::Compile,

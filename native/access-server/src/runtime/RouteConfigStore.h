@@ -178,6 +178,7 @@ private:
                                    const ReadyProjectUpdate &ready);
 
     ProjectConfigCompiler project_compiler_;
+    AccessUpstreamSwrr::Options static_upstream_options_{};
     AccessServiceSelectorFactory service_selector_factory_;
     ProxyAddressSelectorFactory selector_factory_;
     UpstreamTlsClientIdentityResolver tls_client_identity_resolver_;

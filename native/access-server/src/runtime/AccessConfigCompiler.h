@@ -50,7 +50,9 @@ using CompiledTlsCertificateConfigResult = std::expected<CompiledTlsCertificateC
 // the passed-in payloads or runtime publication state.
 class AccessConfigCompiler final : public common::NonCopyable, public common::NonMovable {
 public:
-    explicit AccessConfigCompiler(event::EventLoop &loop) noexcept : loop_(&loop) {}
+    explicit AccessConfigCompiler(event::EventLoop &loop,
+                                  AccessUpstreamSwrr::Options static_upstream_options = {}) noexcept :
+        loop_(&loop), static_upstream_options_(std::move(static_upstream_options)) {}
 
     [[nodiscard]] event::EventLoop &loop() const noexcept { return *loop_; }
     [[nodiscard]] CompiledProjectConfigResult compile_project(std::string_view project, std::string_view content,
@@ -63,6 +65,7 @@ public:
 
 private:
     event::EventLoop *loop_ = nullptr;
+    AccessUpstreamSwrr::Options static_upstream_options_{};
     std::optional<AccessScriptCompiler> script_compiler_;
 };
 

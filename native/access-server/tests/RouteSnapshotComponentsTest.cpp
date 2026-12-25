@@ -14,6 +14,7 @@
 
 #include "routing/AccessRouteSnapshot.h"
 #include "routing/ProjectConfigCompiler.h"
+#include "runtime/AccessConfigCompiler.h"
 #include "runtime/ProjectSnapshotRegistry.h"
 #include "runtime/RouteSnapshotPublisher.h"
 
@@ -280,6 +281,80 @@ TEST(RouteSnapshotComponentsTest, PublisherFallsBackToCanonicalOutsideServingWor
 
     EXPECT_EQ(wrong_group.get(), canonical.get());
     EXPECT_TRUE(shares_owner(wrong_group, canonical));
+}
+
+TEST(RouteSnapshotComponentsTest, AccessConfigCompilerPropagatesStaticUpstreamCircuitBreakerPolicy) {
+    constexpr std::string_view kStaticProjectJson = R"({
+        "version": 1,
+        "host": {
+            "api.example.com": {}
+        },
+        "routes": [
+            {
+                "path": "/proxy",
+                "type": "PROXY",
+                "addresses": ["http://127.0.0.1:8080"]
+            }
+        ]
+    })";
+
+    fiber::event::EventLoop loop;
+    bool completed = false;
+    fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
+        fiber::access_server::AccessConfigCompiler default_compiler(loop);
+        auto default_compiled = default_compiler.compile_project("orders", kStaticProjectJson, std::nullopt);
+        EXPECT_TRUE(default_compiled);
+        if (default_compiled && default_compiled->snapshot) {
+            EXPECT_EQ(default_compiled->snapshot->routes().size(), 1U);
+            if (!default_compiled->snapshot->routes().empty() && default_compiled->snapshot->routes()[0].proxy) {
+                const auto &selector = default_compiled->snapshot->routes()[0].proxy->address_selector;
+                EXPECT_NE(selector, nullptr);
+                if (selector != nullptr) {
+                    for (std::size_t attempt = 0; attempt < 30; ++attempt) {
+                        auto selected = selector->select_address(std::nullopt, {});
+                        EXPECT_TRUE(selected) << "attempt " << attempt;
+                        if (selected) {
+                            selector->report_address(*selected, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        fiber::access_server::AccessConfigCompiler enabled_compiler(loop,
+                                                                    fiber::access_server::AccessUpstreamSwrr::Options{
+                                                                            .max_fails = 1,
+                                                                            .fail_timeout = std::chrono::hours(1),
+                                                                    });
+        auto enabled_compiled = enabled_compiler.compile_project("orders", kStaticProjectJson, std::nullopt);
+        EXPECT_TRUE(enabled_compiled);
+        if (enabled_compiled && enabled_compiled->snapshot) {
+            EXPECT_EQ(enabled_compiled->snapshot->routes().size(), 1U);
+            if (!enabled_compiled->snapshot->routes().empty() && enabled_compiled->snapshot->routes()[0].proxy) {
+                const auto &selector = enabled_compiled->snapshot->routes()[0].proxy->address_selector;
+                EXPECT_NE(selector, nullptr);
+                if (selector != nullptr) {
+                    auto first = selector->select_address(std::nullopt, {});
+                    EXPECT_TRUE(first);
+                    if (first) {
+                        selector->report_address(*first, false);
+                    }
+                    auto blocked = selector->select_address(std::nullopt, {});
+                    EXPECT_FALSE(blocked);
+                    if (!blocked) {
+                        EXPECT_EQ(blocked.error().code, fiber::access_server::ProxyAddressSelectErrorCode::CircuitOpen);
+                    }
+                }
+            }
+        }
+
+        completed = true;
+        loop.stop();
+        co_return;
+    });
+
+    loop.run();
+    EXPECT_TRUE(completed);
 }
 
 } // namespace
